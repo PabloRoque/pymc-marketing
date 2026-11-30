@@ -227,10 +227,13 @@ def _centred_covariates(
 ) -> xr.DataArray:
     """Centre campaign covariates on their channel's spend-share-weighted mean.
 
-    The covariate term then reallocates efficiency between a channel's
-    campaigns but cannot move the channel total. Dead campaigns (``cap`` of
-    0, as in ``live``) take no part in the mean and get a zero row: their
-    multiplier stays pinned at one whatever the platform says about them.
+    This does not change the model: the multipliers are normalised within
+    each channel, which cancels any per-channel shift of the covariate term.
+    It keeps that term's exponent near zero, so a covariate on a large scale
+    (log impressions) does not overflow ``exp``. Dead campaigns (``cap`` of 0,
+    as in ``live``) take no part in the mean and get a zero row, so the
+    registered data show no signal for them; their multiplier is pinned at
+    one by the effect either way.
     """
     parent_dim = str(channel_of.name)
     live_share = share.where(live, 0.0)
@@ -311,9 +314,13 @@ class NestedMediaEffect(DataVarMuEffect):
         Name of a variable in ``mmm.xarray_dataset`` with dims
         ``(child_dim, covariate_dim)`` holding per-campaign covariates
         (e.g. log clicks per unit spend, log impressions, CTR).  They enter
-        the campaign amplitude multiplier and are spend-share-weighted-centred
-        *within each channel* at build time, so they reallocate efficiency
-        between a channel's campaigns without moving the channel-level total.
+        the campaign amplitude multiplier before its normalisation within
+        each channel, so only their differences between a channel's live
+        campaigns matter: they reallocate efficiency between those campaigns
+        and cannot move the channel total.  A covariate that is constant
+        within every channel carries nothing and warns.  They are registered
+        centred on the channel's spend-weighted mean, which changes nothing
+        in the model and keeps ``exp`` in range.
         A covariate is a hypothesis about efficiency, not evidence of it: its
         coefficient is learned only where the spend mix varies, and where it
         does not the coefficient stays at its prior, so the prior is where
@@ -321,7 +328,10 @@ class NestedMediaEffect(DataVarMuEffect):
         (``log(clicks / spend)``) a coefficient of 1 reads "sales efficiency
         follows click efficiency one for one" and 0 "ignore it".
     covariate_dim : str
-        Name of the covariate dimension.  Default ``"covariate"``.
+        Name of the covariate dimension.  Default ``"covariate"``.  When two
+        effects in one model carry covariates, give each its own
+        ``covariate_dim``: on a shared one, xarray aligns their labels in the
+        dataset and the gaps are filled with zeros.
     gamma_mu, gamma_sigma : float
         Mean and scale of the Normal prior on the covariate coefficients.
         The default ``gamma_mu=0`` states no direction; a positive mean with
@@ -553,6 +563,27 @@ class NestedMediaEffect(DataVarMuEffect):
             )
         cov = cov.transpose(self.child_dim, self.covariate_dim)
         centred = _centred_covariates(cov, share, live, channel_of, self.child_dim)
+        # centred values of live campaigns are their differences within the
+        # channel, the only part the normalised multipliers see
+        flat = [
+            str(label)
+            for label, moves in zip(
+                centred[self.covariate_dim].values,
+                (np.abs(centred.values) > 1e-12).any(axis=0),
+                strict=True,
+            )
+            if not moves
+        ]
+        if flat:
+            warnings.warn(
+                f"Covariates {flat} in {self.covariate_var!r} are constant "
+                "within every channel, so they cannot move any multiplier and "
+                "their coefficients stay at the prior. If another effect "
+                "carries covariates on the same covariate_dim, give each "
+                "effect its own.",
+                UserWarning,
+                stacklevel=3,
+            )
         if self.covariate_dim not in model.coords:
             model.add_coord(
                 self.covariate_dim,

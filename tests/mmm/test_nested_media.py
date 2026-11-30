@@ -449,6 +449,31 @@ def test_covariates_finite_with_all_zero_channel():
     np.testing.assert_allclose(share @ cov_centred[tv], 0.0, atol=1e-12)
 
 
+def test_covariate_constant_within_every_channel_warns():
+    # e.g. a second effect's covariate filled with zeros on a shared covariate_dim
+    mmm = _make_mock_mmm_with_covariates()
+    channel_level = [{"tv": 1.0, "search": -2.0}[MAPPING[c]] for c in CAMPAIGNS]
+    mmm.xarray_dataset["covariates"][:, 1] = channel_level
+    effect = NestedMediaEffect(child_to_parent=MAPPING, covariate_var="covariates")
+    with mmm.model, pytest.warns(UserWarning, match=r"Covariates \['ctr'\]"):
+        effect.create_data(mmm)
+
+
+def test_covariates_on_a_large_scale_keep_the_multipliers_finite():
+    # the multipliers only see differences within a channel; centring keeps
+    # exp in range when the covariate itself is large
+    mmm = _make_mock_mmm_with_covariates()
+    mmm.xarray_dataset["covariates"] += 1_000.0
+    effect = NestedMediaEffect(
+        child_to_parent=MAPPING, covariate_var="covariates", gamma_mu=1.0
+    )
+    with mmm.model:
+        effect.create_data(mmm)
+        effect.create_effect(mmm)
+        prior = pm.sample_prior_predictive(draws=20, random_seed=3).prior
+    assert np.isfinite(prior["nested_media_beta_multiplier"]).all()
+
+
 def test_covariate_prior_predictive():
     mmm = _make_mock_mmm_with_covariates()
     effect = NestedMediaEffect(child_to_parent=MAPPING, covariate_var="covariates")
