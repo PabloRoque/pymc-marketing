@@ -87,14 +87,12 @@ def _channel_of(campaigns=CAMPAIGNS):
     )
 
 
-def test_prepare_saturation_builds_a_channel_level_copy():
-    mmm = _make_mock_mmm()
+def test_channel_saturation_is_a_channel_level_copy():
     effect = NestedMediaEffect(child_to_parent=MAPPING)
-    effect._prepare_saturation(mmm.model, "nested_media_channel", ["tv", "search"], ())
+    saturation = effect._channel_saturation(())
 
-    assert list(mmm.model.coords["nested_media_channel"]) == ["tv", "search"]
-    assert effect._saturation.prefix == "nested_media_saturation"
-    for prior in effect._saturation.function_priors.values():
+    assert saturation.prefix == "nested_media_saturation"
+    for prior in saturation.function_priors.values():
         assert prior.dims == ("nested_media_channel",)
     # the user's saturation is left as it was
     assert effect.saturation.prefix == "saturation"
@@ -256,8 +254,11 @@ def test_register_campaign_parameters():
 
     with model:
         effect.create_data(mmm)
-        effect._built._create_distributions()
-        effect._register_campaign_parameters(model, const(1.0), const(2.0), const(3.0))
+        saturation = effect._channel_saturation(())
+        saturation._create_distributions()
+        effect._register_campaign_parameters(
+            model, saturation, const(1.0), const(2.0), const(3.0)
+        )
 
     alpha, lam, beta_c, lam_c = pm.draw(
         [
@@ -625,7 +626,7 @@ def test_build_does_not_mutate_saturation():
         effect.create_data(mmm)
         effect.create_effect(mmm)
     assert effect.saturation.to_dict() == before
-    assert effect._built.prefix == "nested_media_saturation"
+    assert effect.saturation.prefix == "saturation"
 
 
 def test_covariate_bad_dims_raises():
@@ -1064,7 +1065,7 @@ def _power_law_contribution(saturation, rho, z_beta):
     names = [
         f"{p}_campaign_contribution",
         f"{p}_beta_multiplier",
-        *effect._built.variable_mapping.values(),
+        *effect._channel_saturation(()).variable_mapping.values(),
     ]
     graphs = model.replace_rvs_by_values([model[n] for n in names])
     values = model.compile_fn(
@@ -1080,7 +1081,7 @@ def _power_law_contribution(saturation, rho, z_beta):
     cap = model[f"{p}_campaign_cap"].get_value()
     params = {
         name: out[var].values[parent]
-        for name, var in effect._built.variable_mapping.items()
+        for name, var in effect._channel_saturation(()).variable_mapping.items()
     }
     return model, out, x, cap, params
 
@@ -1157,8 +1158,8 @@ def test_rho_ties_the_curve_to_size(rho):
     names = [
         f"{p}_campaign_contribution",
         f"{p}_beta_multiplier",
-        effect._built.variable_mapping["alpha"],
-        effect._built.variable_mapping["lam"],
+        effect._channel_saturation(()).variable_mapping["alpha"],
+        effect._channel_saturation(()).variable_mapping["lam"],
     ]
     graphs = model.replace_rvs_by_values([model[n] for n in names])
     values = model.compile_fn(
@@ -1409,7 +1410,7 @@ def test_library_saturation_shapes():
             idata = pm.sample_prior_predictive(draws=5, random_seed=3)
         assert "nested_media_campaign_contribution" in idata.prior
         # channel-level saturation params exist with the effect's channel dim
-        for var_name in effect._built.variable_mapping.values():
+        for var_name in effect._channel_saturation(()).variable_mapping.values():
             assert mmm.model[var_name].type.dims == ("nested_media_channel",)
 
 
@@ -1798,7 +1799,9 @@ def test_saturation_priors_default_to_the_model_dims():
     ).add_mu_effect(effect)
     mmm.build_model(X=X, y=y)
     dims = mmm.model.named_vars_to_dims
-    for var_name in effect._built.variable_mapping.values():
+    for var_name in effect._channel_saturation(
+        tuple(mmm.dims)
+    ).variable_mapping.values():
         assert dims[var_name] == ("geo", "nested_media_channel")
     assert dims["saturation_lam"] == ("geo", "channel")
     with mmm.model:
@@ -1836,7 +1839,7 @@ def test_nested_zero_sum_prior_composes_without_explicit_dims():
         saturation=LogisticSaturation(),
     ).add_mu_effect(effect)
     mmm.build_model(X=X, y=y)
-    alpha_name = effect._built.variable_mapping["alpha"]
+    alpha_name = effect._channel_saturation(tuple(mmm.dims)).variable_mapping["alpha"]
     assert mmm.model.named_vars_to_dims[alpha_name] == ("geo", "nested_media_channel")
     with mmm.model:
         prior = pm.sample_prior_predictive(draws=20, random_seed=seed).prior
@@ -1932,8 +1935,8 @@ def test_lift_test_with_per_geo_channel_scale_builds():
     names = [
         f"{p}_lift_measurements_model_estimated_lift",
         f"{p}_beta_multiplier",
-        effect._built.variable_mapping["alpha"],
-        effect._built.variable_mapping["lam"],
+        effect._channel_saturation(tuple(mmm.dims)).variable_mapping["alpha"],
+        effect._channel_saturation(tuple(mmm.dims)).variable_mapping["lam"],
     ]
     values = model.compile_fn(
         model.replace_rvs_by_values([model[n] for n in names]),

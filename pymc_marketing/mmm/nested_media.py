@@ -94,7 +94,7 @@ import pandas as pd
 import pymc as pm
 import pymc.dims as pmd
 import xarray as xr
-from pydantic import Field, InstanceOf, PrivateAttr
+from pydantic import Field, InstanceOf
 from pymc_extras.prior import Prior
 from pytensor.xtensor.type import XTensorVariable, as_xtensor
 
@@ -414,14 +414,6 @@ class NestedMediaEffect(DataVarMuEffect):
     gamma_sigma: float = Field(0.5, gt=0)
 
     model_config = {"arbitrary_types_allowed": True}
-    _saturation: SaturationTransformation | None = PrivateAttr(default=None)
-
-    @property
-    def _built(self) -> SaturationTransformation:
-        """The build-time copy of ``saturation`` with this effect's prefix and dims."""
-        if self._saturation is None:
-            raise RuntimeError("Build the model before using the effect's saturation.")
-        return self._saturation
 
     def create_data(self, mmm: Model) -> None:
         """Register campaign spend plus the static index, scale and share data.
@@ -457,7 +449,8 @@ class NestedMediaEffect(DataVarMuEffect):
         )
         parent_idx = np.array([channels.index(ch) for ch in channel_of.values])
 
-        self._prepare_saturation(model, channel_coord, channels, tuple(mmm.dims))
+        if channel_coord not in model.coords:
+            model.add_coord(channel_coord, channels)
         super().create_data(mmm)
 
         scale, cap = self._scale_and_cap(mmm, spend, channel_of, channels)
@@ -480,26 +473,21 @@ class NestedMediaEffect(DataVarMuEffect):
 
         self._register_covariates(mmm, model, share, live, channel_of)
 
-    def _prepare_saturation(
-        self,
-        model: pm.Model,
-        channel_coord: str,
-        channels: list[str],
-        model_dims: tuple[str, ...],
-    ) -> None:
-        """Build the saturation with channel-level priors, gathered to campaigns later.
+    def _channel_saturation(
+        self, model_dims: tuple[str, ...]
+    ) -> SaturationTransformation:
+        """Return ``saturation`` with this effect's prefix and channel-level prior dims.
 
-        Priors without dims get ``(*model_dims, channel_coord)``, as the MMM
-        gives its own saturation priors ``(*dims, "channel")``, so a
-        decomposed channel keeps one curve per model cell.
+        A copy, so the user's object keeps its prefix and prior dims. Priors
+        without dims get ``(*model_dims, channel_coord)``, as the MMM gives its
+        own saturation priors ``(*dims, "channel")``, so a decomposed channel
+        keeps one curve per model cell; they are gathered to campaigns later.
         """
-        if channel_coord not in model.coords:
-            model.add_coord(channel_coord, channels)
-        # a build-time copy: the user's object keeps its prefix and prior dims
-        self._saturation = self.saturation.with_default_prior_dims(
-            (*model_dims, channel_coord)
+        saturation = self.saturation.with_default_prior_dims(
+            (*model_dims, f"{self.prefix}_{self.parent_dim}")
         )
-        self._saturation.prefix = f"{self.prefix}_saturation"
+        saturation.prefix = f"{self.prefix}_saturation"
+        return saturation
 
     def _scale_and_cap(
         self,
@@ -732,9 +720,10 @@ class NestedMediaEffect(DataVarMuEffect):
         beta_multiplier = self._campaign_multiplier(model)
 
         # channel-level saturation parameters, gathered to campaigns
+        saturation = self._channel_saturation(tuple(mmm.dims))
         shape_params = {
             name: self._gather_to_campaigns(model, var)
-            for name, var in self._built._create_distributions().items()
+            for name, var in saturation._create_distributions().items()
         }
 
         # the campaign curve is the channel curve scaled by campaign size on
@@ -743,13 +732,15 @@ class NestedMediaEffect(DataVarMuEffect):
         # nothing divides by zero and it contributes nothing at any spend
         size = (cap + (1 - live)) ** self.rho
         x_rel = x_scaled / size
-        curve = self._built.function(x_rel, dim=Dim.DATE, **shape_params)
+        curve = saturation.function(x_rel, dim=Dim.DATE, **shape_params)
         campaign_contribution = pmd.Deterministic(
             f"{p}_{self.child_dim}_contribution",
             live * size * beta_multiplier * curve,
         )
 
-        self._register_campaign_parameters(model, live, size, beta_multiplier)
+        self._register_campaign_parameters(
+            model, saturation, live, size, beta_multiplier
+        )
 
         pmd.Deterministic(
             f"{p}_{self.parent_dim}_contribution",
@@ -817,29 +808,30 @@ class NestedMediaEffect(DataVarMuEffect):
     def _register_campaign_parameters(
         self,
         model: pm.Model,
+        saturation: SaturationTransformation,
         live: XTensorVariable,
         size: XTensorVariable,
         beta_multiplier: XTensorVariable,
     ) -> None:
         """Per-campaign amplitude and half-saturation point, for reporting."""
         p = self.prefix
-        amplitude = self._built.amplitude_param
+        amplitude = saturation.amplitude_param
         if amplitude is not None:
             pmd.Deterministic(
                 f"{p}_beta_{self.child_dim}",
                 self._gather_to_campaigns(
-                    model, model[self._built.variable_mapping[amplitude]]
+                    model, model[saturation.variable_mapping[amplitude]]
                 )
                 * live
                 * size
                 * beta_multiplier,
             )
-        if isinstance(self._built, MichaelisMentenSaturation):
+        if isinstance(saturation, MichaelisMentenSaturation):
             # half-saturation point of campaign c on the scaled-spend axis
             pmd.Deterministic(
                 f"{p}_lam_{self.child_dim}",
                 self._gather_to_campaigns(
-                    model, model[self._built.variable_mapping["lam"]]
+                    model, model[saturation.variable_mapping["lam"]]
                 )
                 * size,
             )
@@ -934,7 +926,8 @@ class NestedMediaEffect(DataVarMuEffect):
         )
 
         rho = self.rho
-        saturation_function = self._built.function
+        saturation = self._channel_saturation(tuple(mmm.dims))
+        saturation_function = saturation.function
 
         def campaign_curve(x, cap, beta_mult, **shape_params):
             live = (cap > 0).astype(cap.type.dtype)
@@ -946,7 +939,7 @@ class NestedMediaEffect(DataVarMuEffect):
         variable_mapping = {
             "cap": f"{p}_{self.child_dim}_cap",
             "beta_mult": f"{p}_beta_multiplier",
-            **self._built.variable_mapping,
+            **saturation.variable_mapping,
         }
 
         add_saturation_observations(
