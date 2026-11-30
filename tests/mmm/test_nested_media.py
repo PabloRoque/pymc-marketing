@@ -631,6 +631,44 @@ def test_lift_test_measurements():
     assert np.isfinite(logp)
 
 
+def test_integer_campaign_ids_build_like_string_ids():
+    # platform exports give numeric ids; child_to_parent keys are strings
+    def constants(ds, mapping):
+        model = pm.Model(
+            coords={"date": ds["date"].values, "campaign": ds["campaign"].values}
+        )
+        mmm = type("MockMMM", (), {"dims": (), "model": model, "xarray_dataset": ds})()
+        effect = NestedMediaEffect(child_to_parent=mapping, covariate_var="covariates")
+        with model:
+            effect.create_data(mmm)
+            effect.create_effect(mmm)
+        names = ["campaign_cap", "spend_share", "covariates", "parent_idx"]
+        return {n: model[f"nested_media_{n}"].get_value() for n in names}
+
+    ds = _make_mock_mmm().xarray_dataset
+    ds["covariates"] = xr.DataArray(
+        np.random.default_rng(1).normal(size=(len(CAMPAIGNS), 1)),
+        dims=("campaign", "covariate"),
+        coords={"covariate": ["log_ctr"]},
+    )
+    ids = list(range(101, 101 + len(CAMPAIGNS)))
+    expected = constants(ds, MAPPING)
+    numeric = constants(
+        ds.assign_coords(campaign=ids),
+        {str(i): MAPPING[c] for i, c in zip(ids, CAMPAIGNS, strict=True)},
+    )
+    for name, value in expected.items():
+        np.testing.assert_allclose(numeric[name], value)
+
+
+def test_negative_spend_warns():
+    mmm = _make_mock_mmm()
+    mmm.xarray_dataset["campaign_data"][3, 0] = -0.5
+    effect = NestedMediaEffect(child_to_parent=MAPPING)
+    with mmm.model, pytest.warns(UserWarning, match="contains negative values"):
+        effect.create_data(mmm)
+
+
 def test_lift_row_on_a_dead_campaign_is_rejected():
     mmm = _make_mock_mmm()
     mmm.xarray_dataset["campaign_data"].loc[{"campaign": "tv_promo"}] = 0.0

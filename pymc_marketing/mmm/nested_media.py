@@ -193,6 +193,13 @@ def _spend_shares(
     )
 
 
+def _str_labels(data: xr.DataArray, dim: str) -> xr.DataArray:
+    """Relabel ``dim`` with strings, so numeric ids align with ``child_to_parent``'s keys."""
+    if dim not in data.coords:
+        return data
+    return data.assign_coords({dim: [str(c) for c in data[dim].values]})
+
+
 def _dead_cells(cap: xr.DataArray, child_dim: str) -> list[tuple]:
     """Return the label tuples ``(*cell, child)`` where ``cap`` is 0, skipping NaN."""
     cell_dims = [d for d in cap.dims if d != child_dim]
@@ -408,8 +415,18 @@ class NestedMediaEffect(DataVarMuEffect):
         p = self.prefix
         channel_coord = f"{p}_{self.parent_dim}"
 
-        spend = mmm.xarray_dataset[self.data_vars[0]]
-        campaigns = [str(c) for c in spend[self.child_dim].values]
+        spend = _str_labels(mmm.xarray_dataset[self.data_vars[0]], self.child_dim)
+        campaigns = list(spend[self.child_dim].values)
+        if (spend < 0).any():
+            warnings.warn(
+                f"{self.data_vars[0]!r} contains negative values, such as "
+                "refunds or credits. Saturation curves are not meant for "
+                "negative spend: below zero a curve can change sign or cross "
+                "a pole, so a refund can give a large positive contribution. "
+                "Net refunds out of spend, or clip at zero.",
+                UserWarning,
+                stacklevel=3,
+            )
         channels = self._validate_mapping(campaigns, model)
         channel_of = xr.DataArray(
             [self.child_to_parent[c] for c in campaigns],
@@ -528,7 +545,7 @@ class NestedMediaEffect(DataVarMuEffect):
         if self.covariate_var is None:
             return
         p = self.prefix
-        cov = mmm.xarray_dataset[self.covariate_var]
+        cov = _str_labels(mmm.xarray_dataset[self.covariate_var], self.child_dim)
         if set(cov.dims) != {self.child_dim, self.covariate_dim}:
             raise ValueError(
                 f"{self.covariate_var!r} must have dims exactly "
