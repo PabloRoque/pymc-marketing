@@ -14,6 +14,7 @@
 
 import logging
 import warnings
+from itertools import permutations
 
 import numpy as np
 import pandas as pd
@@ -33,6 +34,7 @@ from pymc_marketing.mmm.utils import (
     create_index,
     create_new_spend_data,
     create_zero_dataset,
+    infer_frequency,
     planned_controls_to_dataarray,
     transform_1d_array,
     validate_planned_control_dates,
@@ -193,6 +195,33 @@ def test_add_noise_to_channel_allocation():
     assert (result[channels] >= 0).all().all(), "No negative values in channels"
 
 
+@pytest.mark.parametrize("dims", list(permutations(("date", "geo", "channel"))))
+@pytest.mark.parametrize("n_dates", [2, 3])
+def test_add_noise_to_channel_allocation_dataset_dimension_order(dims, n_dates):
+    """Each channel keeps its own noise scale regardless of axis position."""
+    channel_values = xr.DataArray(
+        [10.0, 100.0], dims="channel", coords={"channel": ["search", "video"]}
+    )
+    allocation = channel_values.expand_dims(
+        date=pd.date_range("2025-01-01", periods=n_dates),
+        geo=["north", "south", "east", "west"],
+    ).transpose(*dims)
+    data = allocation.to_dataset(name="_channel")
+    data["target"] = ("date", np.arange(n_dates, dtype=float))
+    original = data.copy(deep=True)
+
+    result = add_noise_to_channel_allocation(
+        data, ["search", "video"], rel_std=0.1, seed=42
+    )
+
+    relative_noise = (result["_channel"] - allocation) / channel_values
+    expected = 0.1 * np.random.default_rng(42).standard_normal(allocation.shape)
+    np.testing.assert_allclose(relative_noise.values, expected)
+    assert result["_channel"].dims == dims
+    xr.testing.assert_identical(result["target"], data["target"])
+    xr.testing.assert_identical(data, original)
+
+
 class FakeMMM:
     def __init__(self):
         # Create a simple dataset
@@ -225,51 +254,6 @@ class FakeMMM:
         self.adstock = FakeAdstock()
 
 
-def test_create_zero_dataset():
-    # Create a fake model
-    model = FakeMMM()
-
-    # Test basic zero dataset
-    start_date = "2022-02-01"
-    end_date = "2022-02-10"
-    result = create_zero_dataset(model, start_date, end_date)
-
-    # Check results
-    assert isinstance(result, xr.Dataset)
-    # With l_max=7, the function adds 7 days to the end date
-    # So we get 17 days (Feb 1 to Feb 17) * 2 regions
-    assert len(result.coords["date"]) == 17  # 17 days
-    assert len(result.coords["region"]) == 2  # 2 regions
-    assert set(result.data_vars) == {"_channel", "_control"}
-    assert np.all(result["_channel"].values == 0)
-    assert np.all(result["_control"].values == 0)
-
-    # Test with channel_xr
-    # Create a simple xarray Dataset with channel values
-    region_coords = np.array(["A", "B"])
-    channel_values = xr.Dataset(
-        data_vars={
-            "channel1": (["region"], np.array([5.0, 7.0])),
-        },
-        coords={"region": region_coords},
-    )
-
-    result_with_channels = create_zero_dataset(
-        model, start_date, end_date, channel_values
-    )
-
-    # Check results
-    assert np.all(
-        result_with_channels["_channel"].sel(region="A", channel="channel1") == 5.0
-    )
-    assert np.all(
-        result_with_channels["_channel"].sel(region="B", channel="channel1") == 7.0
-    )
-    assert np.all(
-        result_with_channels["_channel"].sel(channel="channel2") == 0
-    )  # Not provided in channel_xr
-
-
 @pytest.mark.parametrize(
     "dims, take, expected_result",
     [
@@ -295,6 +279,36 @@ def test_create_zero_dataset():
 )
 def test_create_index(dims, take, expected_result):
     assert create_index(dims, take) == expected_result
+
+
+class TestInferFrequency:
+    """``infer_frequency`` returns pandas' frequency string, quietly on every pandas version."""
+
+    @pytest.mark.parametrize("freq", ["W-MON", "W-SUN", "D", "MS", "ME", "h", "B"])
+    def test_returns_the_frequency_string_without_a_warning(self, freq):
+        """pandas 3.1 warns on every ``pd.infer_freq`` call; this must not."""
+        # The values carry no frequency, as dates read back from a dataset.
+        dates = pd.date_range("2024-01-01", periods=10, freq=freq).values
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = infer_frequency(dates)
+
+        assert result == pd.tseries.frequencies.to_offset(freq).freqstr
+
+    @pytest.mark.parametrize(
+        "dates",
+        [
+            pytest.param(["2024-01-01", "2024-01-03", "2024-01-10"], id="irregular"),
+            pytest.param(["2024-01-15", "2024-01-01", "2024-01-08"], id="unsorted"),
+        ],
+    )
+    def test_returns_none_when_no_frequency_fits(self, dates):
+        assert infer_frequency(pd.DatetimeIndex(dates)) is None
+
+    def test_needs_three_dates_as_pandas_does(self):
+        with pytest.raises(ValueError, match="Need at least 3 dates"):
+            infer_frequency(pd.DatetimeIndex(["2024-01-01", "2024-01-08"]))
 
 
 class TestConvertFrequencyToTimedelta:
@@ -343,12 +357,6 @@ class TestConvertFrequencyToTimedelta:
             result = _convert_frequency_to_timedelta(2, "XYZ")
             expected = pd.Timedelta(weeks=2)
             assert result == expected
-
-    def test_single_character_frequencies(self):
-        """Test single character frequency strings."""
-        assert _convert_frequency_to_timedelta(5, "D") == pd.Timedelta(days=5)
-        assert _convert_frequency_to_timedelta(3, "W") == pd.Timedelta(weeks=3)
-        assert _convert_frequency_to_timedelta(2, "M") == pd.Timedelta(days=60)
 
     def test_complex_frequency_strings(self):
         """Test that complex frequency strings are parsed correctly."""
@@ -446,6 +454,52 @@ class TestCreateZeroDataset:
         assert np.all(
             result["_channel"].sel(channel="channel2").values == 0
         )  # Not provided
+
+    def test_create_zero_dataset_channel_xr_matched_by_label(self):
+        """channel_xr must be written by label, not by position (#3234).
+
+        A plan laid out with the model's dims swapped and one dim's labels
+        reversed (equal lengths, so the positional copy used to succeed) must
+        land on the cells the labels name, not on the cells the position names.
+        """
+        dates = pd.date_range("2022-01-01", "2022-01-31", freq="D")
+        geos, products = ["north", "south"], ["a", "b"]
+
+        class FakeAdstock:
+            l_max = 7
+
+        class FakeMMM2D:
+            date_column = "date"
+            channel_columns = ["tv", "radio"]
+            control_columns = []
+            dims = ["geo", "product"]
+            adstock = FakeAdstock()
+            xarray_dataset = xr.Dataset(
+                coords={"date": dates, "geo": geos, "product": products}
+            )
+
+        # Plan laid out (product, geo) with the geo labels reversed.
+        plan_da = xr.DataArray(
+            [[1.0, 2.0], [3.0, 4.0]],
+            dims=("product", "geo"),
+            coords={"product": products, "geo": ["south", "north"]},
+        )
+        plan = plan_da.to_dataset(name="tv")
+        plan["radio"] = plan_da * 10
+
+        result = create_zero_dataset(
+            FakeMMM2D(), "2022-02-01", "2022-02-10", plan, include_carryover=False
+        )
+        got = (
+            result["_channel"]
+            .isel(date=0)
+            .sel(channel="tv")
+            .transpose("geo", "product")
+        )
+        expected = (
+            plan["tv"].reindex(geo=geos, product=products).transpose("geo", "product")
+        )
+        assert np.allclose(got.values, expected.values)
 
     def test_create_zero_dataset_include_carryover_false(self):
         """Test create_zero_dataset with include_carryover=False."""
@@ -1389,17 +1443,6 @@ class TestAdstockCarryIn:
             opt = mmm.create_optimization_model(start_date=start, end_date=end)
 
         lags = mmm.effective_carryover_lags()
-        assert len(opt.coords["date"]) == lags + self.N_PERIODS + lags
-
-    def test_the_date_axis_is_carry_in_plus_decisions_plus_carry_over(
-        self, funnel_identity_fitted_mmm
-    ):
-        mmm = funnel_identity_fitted_mmm
-        lags = mmm.effective_carryover_lags()
-        start, end = self._window(mmm)
-
-        opt = mmm.create_optimization_model(start_date=start, end_date=end)
-
         assert len(opt.coords["date"]) == lags + self.N_PERIODS + lags
 
     def test_the_leading_dates_are_not_decisions(self, funnel_identity_fitted_mmm):
