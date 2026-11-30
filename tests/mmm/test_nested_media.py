@@ -1534,15 +1534,6 @@ def test_unscaled_saturation_warns_on_real_mmm(campaign_mmm_data, explicit_scali
     )
 
 
-@pytest.mark.xfail(
-    reason=(
-        "MMM.load rebuilds X via fit_data as a DataFrame, which cannot carry "
-        "the (date, campaign) variable, so create_data cannot find "
-        "campaign_data on reload. Needs Dataset-aware fit_data or an "
-        "idata_groups()-based supplementary-data route on the effect."
-    ),
-    strict=True,
-)
 def test_save_load_roundtrip(campaign_mmm_data, tmp_path):
     mmm = _make_mmm()
     mmm.build_model(X=campaign_mmm_data["X"], y=campaign_mmm_data["y"])
@@ -1550,7 +1541,7 @@ def test_save_load_roundtrip(campaign_mmm_data, tmp_path):
         idata = pm.sample_prior_predictive(draws=10, random_seed=seed)
     idata["/posterior"] = idata["/prior"].to_dataset()
     idata["/fit_data"] = mmm.create_fit_data(
-        campaign_mmm_data["X_df"], campaign_mmm_data["y_series"]
+        campaign_mmm_data["X"], campaign_mmm_data["y"]
     )
     mmm.idata = idata
     mmm.set_idata_attrs(idata=idata)
@@ -1560,7 +1551,28 @@ def test_save_load_roundtrip(campaign_mmm_data, tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         loaded = MMM.load(str(fname))
+
     assert isinstance(loaded.mu_effects[0], NestedMediaEffect)
+    for name in [
+        "campaign_data",
+        "nested_media_campaign_cap",
+        "nested_media_spend_share",
+    ]:
+        np.testing.assert_allclose(
+            loaded.model[name].get_value(), mmm.model[name].get_value()
+        )
+
+    def predict(model):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return model.sample_posterior_predictive(
+                X=campaign_mmm_data["X"],
+                extend_idata=False,
+                random_seed=seed,
+                progressbar=False,
+            )
+
+    xr.testing.assert_allclose(predict(loaded), predict(mmm))
 
 
 @pytest.fixture(scope="module")
