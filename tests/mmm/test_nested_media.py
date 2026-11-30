@@ -90,7 +90,7 @@ def _channel_of(campaigns=CAMPAIGNS):
 def test_prepare_saturation_builds_a_channel_level_copy():
     mmm = _make_mock_mmm()
     effect = NestedMediaEffect(child_to_parent=MAPPING)
-    effect._prepare_saturation(mmm.model, "nested_media_channel", ["tv", "search"])
+    effect._prepare_saturation(mmm.model, "nested_media_channel", ["tv", "search"], ())
 
     assert list(mmm.model.coords["nested_media_channel"]) == ["tv", "search"]
     assert effect._saturation.prefix == "nested_media_saturation"
@@ -1677,6 +1677,65 @@ def _geo_dataset(rng):
     return X, y
 
 
+def test_saturation_priors_default_to_the_model_dims():
+    # like the MMM's own saturation, a decomposed channel keeps one curve per geo
+    X, y = _geo_dataset(np.random.default_rng(seed))
+    effect = NestedMediaEffect(child_to_parent=SOCIAL_MAPPING)
+    mmm = MMM(
+        channel_columns=["search"],
+        date_column="date",
+        target_column="y",
+        dims=("geo",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    ).add_mu_effect(effect)
+    mmm.build_model(X=X, y=y)
+    dims = mmm.model.named_vars_to_dims
+    for var_name in effect._built.variable_mapping.values():
+        assert dims[var_name] == ("geo", "nested_media_channel")
+    assert dims["saturation_lam"] == ("geo", "channel")
+    with mmm.model:
+        prior = pm.sample_prior_predictive(draws=20, random_seed=seed).prior
+    # the campaign curves now differ by geo
+    beta = prior["nested_media_beta_campaign"]
+    assert not np.allclose(beta.sel(geo="north"), beta.sel(geo="south"))
+
+
+def test_nested_zero_sum_prior_composes_without_explicit_dims():
+    # a NestedZeroSumPrior left without dims gets (geo, nested_media_channel);
+    # its mu takes the base dim, the effect's channel coord
+    from pymc_extras.prior import Prior
+
+    from pymc_marketing.special_priors import NestedZeroSumPrior, Term
+
+    X, y = _geo_dataset(np.random.default_rng(seed))
+    alpha = NestedZeroSumPrior(
+        mu=Prior("Normal", mu=0.0, sigma=0.5, dims="nested_media_channel"),
+        terms={"geo": Term()},
+        sigma=Prior("HalfNormal", sigma=0.3),
+    )
+    effect = NestedMediaEffect(
+        child_to_parent=SOCIAL_MAPPING,
+        saturation=MichaelisMentenSaturation(
+            priors={"alpha": alpha, "lam": Prior("Gamma", mu=1.0, sigma=0.5)}
+        ),
+    )
+    mmm = MMM(
+        channel_columns=["search"],
+        date_column="date",
+        target_column="y",
+        dims=("geo",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    ).add_mu_effect(effect)
+    mmm.build_model(X=X, y=y)
+    alpha_name = effect._built.variable_mapping["alpha"]
+    assert mmm.model.named_vars_to_dims[alpha_name] == ("geo", "nested_media_channel")
+    with mmm.model:
+        prior = pm.sample_prior_predictive(draws=20, random_seed=seed).prior
+    assert np.isfinite(prior["nested_media_campaign_contribution"]).all()
+
+
 def test_lift_test_with_per_geo_channel_scale_builds():
     # unpatched: the cap and channel scale carry the geo dim, and the lift
     # observation graph must index them by the row's geo
@@ -1711,9 +1770,10 @@ def test_lift_test_with_per_geo_channel_scale_builds():
     assert "nested_media_lift_measurements" in mmm.model.named_vars
     assert np.isfinite(mmm.model.compile_logp()(mmm.model.initial_point()))
 
-    # the estimated lift of each row uses that row's geo for both the channel
-    # scale and the campaign cap: check it by value, away from the initial
-    # point, so a swapped geo or campaign index cannot pass
+    # the estimated lift of each row uses that row's geo for the channel
+    # scale, the campaign cap and the channel's saturation parameters: check
+    # it by value, away from the initial point, so a swapped geo or campaign
+    # index cannot pass
     model = mmm.model
     p = effect.prefix
     rng = np.random.default_rng(11)
@@ -1738,15 +1798,15 @@ def test_lift_test_with_per_geo_channel_scale_builds():
     )
     scale = _data_array(model, f"{p}_channel_scale")
     cap = _data_array(model, f"{p}_campaign_cap")
-    assert "geo" in scale.dims and "geo" in cap.dims
+    assert "geo" in scale.dims and "geo" in cap.dims and "geo" in alpha.dims
 
     expected = []
     for row in df_lift.itertuples():
         size = float(cap.sel(geo=row.geo, campaign=row.campaign)) ** effect.rho
         x_scale = float(scale.sel(geo=row.geo, nested_media_channel="social"))
         m_c = float(m.sel(campaign=row.campaign))
-        a = float(alpha.sel(nested_media_channel="social"))
-        k = float(lam.sel(nested_media_channel="social"))
+        a = float(alpha.sel(geo=row.geo, nested_media_channel="social"))
+        k = float(lam.sel(geo=row.geo, nested_media_channel="social"))
 
         def curve(spend, size=size, x_scale=x_scale, m_c=m_c, a=a, k=k):
             x_rel = spend / x_scale / size

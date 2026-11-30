@@ -233,7 +233,8 @@ class NestedMediaEffect(DataVarMuEffect):
     saturation : SaturationTransformation, optional
         Any saturation from :mod:`pymc_marketing.mmm.components.saturation`;
         Michaelis-Menten by default.  Its priors are created at *channel*
-        level (dims default to the effect's channel coordinate) and gathered
+        level, with dims defaulting to the MMM's dims plus the effect's
+        channel coordinate, as for the MMM's own saturation, and gathered
         to campaigns; its amplitude parameter is the channel capacity in
         scaled-spend, scaled-target units.  The saturation is evaluated on
         size-normalized spend ``x / cap_c**rho``, of order one, so the
@@ -397,7 +398,7 @@ class NestedMediaEffect(DataVarMuEffect):
         )
         parent_idx = np.array([channels.index(ch) for ch in channel_of.values])
 
-        self._prepare_saturation(model, channel_coord, channels)
+        self._prepare_saturation(model, channel_coord, channels, tuple(mmm.dims))
         super().create_data(mmm)
 
         scale, cap = self._scale_and_cap(mmm, spend, channel_of, channels)
@@ -421,13 +422,24 @@ class NestedMediaEffect(DataVarMuEffect):
         self._register_covariates(mmm, model, share, live, channel_of)
 
     def _prepare_saturation(
-        self, model: pm.Model, channel_coord: str, channels: list[str]
+        self,
+        model: pm.Model,
+        channel_coord: str,
+        channels: list[str],
+        model_dims: tuple[str, ...],
     ) -> None:
-        """Build the saturation with channel-level priors, gathered to campaigns later."""
+        """Build the saturation with channel-level priors, gathered to campaigns later.
+
+        Priors without dims get ``(*model_dims, channel_coord)``, as the MMM
+        gives its own saturation priors ``(*dims, "channel")``, so a
+        decomposed channel keeps one curve per model cell.
+        """
         if channel_coord not in model.coords:
             model.add_coord(channel_coord, channels)
         # a build-time copy: the user's object keeps its prefix and prior dims
-        self._saturation = self.saturation.with_default_prior_dims((channel_coord,))
+        self._saturation = self.saturation.with_default_prior_dims(
+            (*model_dims, channel_coord)
+        )
         self._saturation.prefix = f"{self.prefix}_saturation"
 
     def _scale_and_cap(
