@@ -1465,12 +1465,18 @@ class VarianceBudget:
         return sigma if xdist else sigma.values
 
 
-def _zero_sum_basis(codes: ArrayLike) -> np.ndarray:
-    """Return an orthonormal basis of the offsets that sum to zero within each group, children by free values.
+def _zero_sum_basis(codes: ArrayLike, weights: ArrayLike | None = None) -> np.ndarray:
+    r"""Return an orthonormal basis of the offsets that sum to zero within each group, children by free values.
 
     A group of :math:`n` children gets :math:`n - 1` columns, the Helmert contrasts of its children: column
     :math:`k` has :math:`k` equal entries, then one of :math:`-k`, scaled to unit length.
     A group with one child gets no column, so its child is 0.
+
+    With ``weights``, one strictly positive value per child, the offsets sum to zero weighted within each group,
+    :math:`\sum_c w_c x_c = 0`. Each group's columns are reflected by the Householder map that sends
+    :math:`u = w / \lVert w \rVert` to :math:`-\mathbf{1} / \sqrt{n}`. The columns stay orthonormal, so
+    the offsets of a group are an isotropic normal on the plane :math:`u^\top x = 0`, with covariance
+    :math:`\text{scale}^2 (I - u u^\top)`. Equal weights within a group change nothing.
     """
     codes = np.asarray(codes)
     counts = np.bincount(codes)
@@ -1486,7 +1492,21 @@ def _zero_sum_basis(codes: ArrayLike) -> np.ndarray:
     column_k = np.arange(free.sum()) - np.repeat(np.cumsum(free) - free, free) + 1
     r, k = rank[:, None], column_k[None, :]
     entry = np.where(r < k, 1.0, np.where(r == k, -k, 0.0)) / np.sqrt(k * (k + 1))
-    return np.where(codes[:, None] == column_group[None, :], entry, 0.0)
+    basis = np.where(codes[:, None] == column_group[None, :], entry, 0.0)
+    if weights is None:
+        return basis
+    weights = np.asarray(weights, dtype=float)
+    if weights.shape != codes.shape or not np.all(np.isfinite(weights) & (weights > 0)):
+        raise ValueError(
+            f"weights must be one finite, strictly positive value per child; got {weights}"
+        )
+    # u = w / |w| and v = u + 1 / sqrt(n) within each group, then H = I - 2 v v^T / v^T v group by group
+    u = weights / np.sqrt(np.bincount(codes, weights**2))[codes]
+    v = u + 1 / np.sqrt(counts[codes])
+    # one unit reflection vector per group (rows), on that group's children
+    R = np.equal.outer(np.arange(len(counts)), codes) * v
+    R /= np.linalg.norm(R, axis=1, keepdims=True)
+    return basis - 2 * R.T @ (R @ basis)
 
 
 class _GroupedZeroSumOffset:
@@ -1499,6 +1519,7 @@ class _GroupedZeroSumOffset:
     The number of variables does not depend on the number of groups, and no group label becomes a name.
     The basis is a dense matrix of children by free values.
     A group with one child gets no free value, and its child is 0.
+    With ``weights``, the offsets sum to zero weighted within each group instead (see :func:`_zero_sum_basis`).
 
     Parameters
     ----------
@@ -1513,6 +1534,8 @@ class _GroupedZeroSumOffset:
         The dim of the children.
     codes : array-like of int
         The group of each child, from 0, in the order of the labels of ``child_dim``.
+    weights : array-like of float, optional
+        One strictly positive weight per child, in the same order as ``codes``. Unset, the zero sum is plain.
     """
 
     def __init__(
@@ -1522,10 +1545,12 @@ class _GroupedZeroSumOffset:
         dims: tuple[str, ...],
         child_dim: str,
         codes: ArrayLike,
+        weights: ArrayLike | None = None,
     ) -> None:
         self.scale, self.centered = scale, centered
         self.dims, self.child_dim = tuple(dims), child_dim
         self.codes = np.asarray(codes)
+        self.weights = None if weights is None else np.asarray(weights)
 
     def create_variable(
         self, name: str, xdist: bool = False
@@ -1535,7 +1560,7 @@ class _GroupedZeroSumOffset:
         Centered, the free values are ``<name>_raw``; not centered, they are the standardized ``<name>_offset``,
         times the scale, as ``Prior(..., centered=False)`` names them.
         """
-        basis = _zero_sum_basis(self.codes).astype(pytensor.config.floatX)
+        basis = _zero_sum_basis(self.codes, self.weights).astype(pytensor.config.floatX)
         model = pm.modelcontext(None)
         # every group has one child: the offset is 0 and nothing is drawn
         if basis.shape[1] == 0:

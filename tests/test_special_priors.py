@@ -54,8 +54,10 @@ from pymc_marketing.special_priors import (
     NestedZeroSumPrior,
     Term,
     VarianceBudget,
+    _GroupedZeroSumOffset,
     _is_LaplacePrior_type,
     _is_LogNormalPrior_type,
+    _zero_sum_basis,
 )
 
 
@@ -1398,9 +1400,9 @@ def test_the_number_of_free_rvs_does_not_grow_with_the_number_of_parents():
     assert n_free_rvs(5) == n_free_rvs(40) == (5, 6)
 
 
-def grouped_offset(scale=0.5, centered=True):
-    from pymc_marketing.special_priors import _GroupedZeroSumOffset
-
+def grouped_offset(
+    scale: float = 0.5, centered: bool = True, weights: np.ndarray | None = None
+) -> tuple[_GroupedZeroSumOffset, dict[str, list[str]], np.ndarray]:
     brands = [f"b{i}" for i in range(7)]
     codes = np.array([0, 0, 0, 0, 1, 1, 2])  # parents with 4, 2 and 1 children
     offset = _GroupedZeroSumOffset(
@@ -1409,6 +1411,7 @@ def grouped_offset(scale=0.5, centered=True):
         dims=("channel", "brand"),
         child_dim="brand",
         codes=codes,
+        weights=weights,
     )
     return offset, {"channel": ["c0", "c1"], "brand": brands}, codes
 
@@ -1642,6 +1645,68 @@ def test_a_grouped_offset_is_distributed_as_a_zero_sum_normal_per_group():
         )
     covariance = np.cov(draws.T)  # the groups are independent
     assert np.abs(covariance[np.ix_(codes == 0, codes == 1)]).max() < 0.01
+
+
+WEIGHTED_CODES = np.array(
+    [0, 1, 0, 2, 1, 0, 3]
+)  # interleaved, two parents with one child
+WEIGHTS = np.array([0.7, 0.6, 0.2, 1.0, 0.4, 0.1, 3.0])
+
+
+def test_a_weighted_basis_is_orthonormal_and_weighted_zero_sum() -> None:
+    basis = _zero_sum_basis(WEIGHTED_CODES, WEIGHTS)
+    assert basis.shape == (
+        7,
+        3,
+    )  # (3 - 1) + (2 - 1) free values; the lone children get none
+    np.testing.assert_allclose(basis.T @ basis, np.eye(3), atol=1e-12)
+    expected = np.zeros((7, 7))
+    for g in np.unique(WEIGHTED_CODES):
+        in_group = WEIGHTED_CODES == g
+        np.testing.assert_allclose(WEIGHTS[in_group] @ basis[in_group], 0.0, atol=1e-12)
+        if in_group.sum() > 1:
+            u = WEIGHTS[in_group] / np.linalg.norm(WEIGHTS[in_group])
+            expected[np.ix_(in_group, in_group)] = np.eye(in_group.sum()) - np.outer(
+                u, u
+            )
+    # the covariance of one isotropic normal per group on its weighted zero-sum plane
+    np.testing.assert_allclose(basis @ basis.T, expected, atol=1e-12)
+
+
+def test_equal_weights_give_the_plain_zero_sum_basis() -> None:
+    weights = np.array([2.0, 5.0, 2.0, 1.0, 5.0, 2.0, 7.0])  # equal within each group
+    np.testing.assert_allclose(
+        _zero_sum_basis(WEIGHTED_CODES, weights),
+        _zero_sum_basis(WEIGHTED_CODES),
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        WEIGHTS[:-1],
+        np.where(np.arange(7) == 2, 0.0, WEIGHTS),
+        -WEIGHTS,
+        np.where(np.arange(7) == 2, np.nan, WEIGHTS),
+    ],
+    ids=["length", "zero", "negative", "nan"],
+)
+def test_invalid_zero_sum_weights_are_rejected(weights: np.ndarray) -> None:
+    with pytest.raises(ValueError, match="strictly positive value per child"):
+        _zero_sum_basis(WEIGHTED_CODES, weights)
+
+
+def test_a_weighted_grouped_offset_sums_to_zero_weighted_in_each_group() -> None:
+    weights = np.array([0.5, 0.3, 0.15, 0.05, 0.9, 0.1, 1.0])
+    offset, coords, codes = grouped_offset(scale=0.5, weights=weights)
+    draws = sample_prior(offset, coords=coords, draws=2_000, random_seed=0)[
+        "variable"
+    ].values.squeeze(0)  # (draw, channel, brand)
+    for g in np.unique(codes):
+        in_group = codes == g
+        assert np.abs((draws[..., in_group] * weights[in_group]).sum(-1)).max() < 1e-10
+    assert np.all(draws[..., codes == 2] == 0)  # the lone child
 
 
 @pytest.mark.parametrize(
