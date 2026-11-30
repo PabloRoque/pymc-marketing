@@ -193,6 +193,24 @@ def _spend_shares(
     )
 
 
+def _dead_cells(cap: xr.DataArray, child_dim: str) -> list[tuple]:
+    """Return the label tuples ``(*cell, child)`` where ``cap`` is 0, skipping NaN."""
+    cell_dims = [d for d in cap.dims if d != child_dim]
+    stacked = cap.transpose(*cell_dims, child_dim).stack(
+        __cell__=[*cell_dims, child_dim]
+    )
+    return [
+        tuple(map(str, label))
+        for label in stacked["__cell__"].values[stacked.values == 0]
+    ]
+
+
+def _preview(items: list, limit: int = 10) -> str:
+    """Show the first ``limit`` items, and how many more there are."""
+    more = f" and {len(items) - limit} more" if len(items) > limit else ""
+    return f"{items[:limit]}{more}"
+
+
 def _centred_covariates(
     cov: xr.DataArray,
     share: xr.DataArray,
@@ -278,7 +296,10 @@ class NestedMediaEffect(DataVarMuEffect):
         spend, the campaign layer cannot move the channel contribution.
         Channels with a single campaign get multiplier 1 (fully pooled)
         automatically. Campaigns with zero historical spend get cap 0 and
-        multiplier 1: they contribute nothing at any spend.
+        multiplier 1: they contribute nothing at any spend, and no evidence
+        source (mix variation, covariates, lift tests) can inform them; a
+        lift test on one is rejected. The same holds for a campaign in a
+        model cell (e.g. a geo) where it never ran, when the cap is per cell.
     covariate_var : str, optional
         Name of a variable in ``mmm.xarray_dataset`` with dims
         ``(child_dim, covariate_dim)`` holding per-campaign covariates
@@ -482,6 +503,17 @@ class NestedMediaEffect(DataVarMuEffect):
                 UserWarning,
                 stacklevel=3,
             )
+        if extra_dims:
+            dead_cells = _dead_cells(cap.where(cap_any > 0, np.nan), self.child_dim)
+            if dead_cells:
+                warnings.warn(
+                    f"Campaigns have no spend in some cells of {extra_dims}: "
+                    f"{_preview(dead_cells)}. There they get cap 0, so spend "
+                    "in that cell contributes nothing, a lift test there is "
+                    "rejected, and the budget optimizer cannot move them in.",
+                    UserWarning,
+                    stacklevel=3,
+                )
         return scale, cap
 
     def _register_covariates(
@@ -799,6 +831,18 @@ class NestedMediaEffect(DataVarMuEffect):
             ``mmm.scalers._target`` when available (per-dim aware; model dim
             columns are then required in ``df_lift_test``), otherwise the
             identity (targets assumed unscaled).
+
+        Returns
+        -------
+        NestedMediaEffect
+            The effect itself.
+
+        Raises
+        ------
+        ValueError
+            If a row's campaign has no spend in the row's cell (cap 0): its
+            estimated lift is zero at every parameter value, so the
+            measurement could not inform the model.
         """
         model = mmm.model
         p = self.prefix
@@ -874,6 +918,38 @@ class NestedMediaEffect(DataVarMuEffect):
         if unknown:
             raise ValueError(f"Unknown campaigns in df_lift_test: {sorted(unknown)}")
         assert_valid_lift_rows(df_lift_test)
+        dead = self._dead_lift_rows(df_lift_test, model)
+        if dead:
+            raise ValueError(
+                f"Lift tests on campaigns with no spend in their cell (cap 0): "
+                f"rows {_preview(dead)}. The campaign contributes nothing there "
+                "at any spend, so the measurement could not inform the model. "
+                "Drop these rows, or refit once the campaign has run there."
+            )
+
+    def _dead_lift_rows(self, df_lift_test: pd.DataFrame, model: pm.Model) -> list:
+        """Index labels of the lift rows whose campaign has cap 0 in the row's cell.
+
+        Cap dims that the table has as columns select the row's cell; the
+        others are reduced with a max, so a row without them is dead only if
+        the campaign is dead in every cell.
+        """
+        name = f"{self.prefix}_{self.child_dim}_cap"
+        dims = model.named_vars_to_dims[name]
+        cap = xr.DataArray(
+            model[name].get_value(),
+            dims=dims,
+            coords={d: [str(c) for c in model.coords[d]] for d in dims},
+        )
+        selected = [d for d in dims if d in df_lift_test.columns]
+        row_cap = cap.sel(
+            {
+                d: xr.DataArray(df_lift_test[d].astype(str).to_numpy(), dims="row")
+                for d in selected
+            }
+        )
+        row_cap = row_cap.max([d for d in row_cap.dims if d != "row"])
+        return list(df_lift_test.index[row_cap.values == 0])
 
     def _row_channel_scale(
         self, rows: pd.DataFrame, row_channel: pd.Series, model: pm.Model

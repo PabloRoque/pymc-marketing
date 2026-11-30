@@ -631,6 +631,29 @@ def test_lift_test_measurements():
     assert np.isfinite(logp)
 
 
+def test_lift_row_on_a_dead_campaign_is_rejected():
+    mmm = _make_mock_mmm()
+    mmm.xarray_dataset["campaign_data"].loc[{"campaign": "tv_promo"}] = 0.0
+    effect = NestedMediaEffect(child_to_parent=MAPPING)
+    with mmm.model, pytest.warns(UserWarning, match="no spend"):
+        effect.create_data(mmm)
+        effect.create_effect(mmm)
+    df_lift = pd.DataFrame(
+        {
+            "campaign": ["search_gen", "tv_promo"],
+            "x": [1.0, 1.0],
+            "delta_x": [0.5, 0.5],
+            "delta_y": [0.1, 0.1],
+            "sigma": [0.05, 0.05],
+        }
+    )
+    with pytest.raises(
+        ValueError, match=r"no spend in their cell \(cap 0\): rows \[1\]"
+    ):
+        effect.add_campaign_lift_test_measurements(df_lift, mmm)
+    assert "nested_media_lift_measurements" not in mmm.model.named_vars
+
+
 def test_lift_test_requires_built_model():
     mmm = _make_mock_mmm()
     effect = NestedMediaEffect(child_to_parent=MAPPING)
@@ -1734,6 +1757,47 @@ def test_nested_zero_sum_prior_composes_without_explicit_dims():
     with mmm.model:
         prior = pm.sample_prior_predictive(draws=20, random_seed=seed).prior
     assert np.isfinite(prior["nested_media_campaign_contribution"]).all()
+
+
+def test_a_campaign_dead_in_one_geo_warns_and_rejects_lift_rows_there():
+    # with per-geo channel scaling the cap is per (geo, campaign)
+    from pymc_marketing.mmm import DataDerivedScaling, Scaling
+
+    X, y = _geo_dataset(np.random.default_rng(seed))
+    X["campaign_data"].loc[{"geo": "south", "campaign": "social_c"}] = 0.0
+    effect = NestedMediaEffect(child_to_parent=SOCIAL_MAPPING)
+    mmm = MMM(
+        channel_columns=["search"],
+        date_column="date",
+        target_column="y",
+        dims=("geo",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        scaling=Scaling(
+            target=DataDerivedScaling(dims=(), method="max"),
+            channel=DataDerivedScaling(dims=(), method="max"),
+        ),
+    ).add_mu_effect(effect)
+    with pytest.warns(UserWarning, match=r"\('south', 'social_c'\)") as record:
+        mmm.build_model(X=X, y=y)
+    assert not any("have no spend in the data" in str(w.message) for w in record)
+
+    def lift_row(geo):
+        return pd.DataFrame(
+            {
+                "campaign": ["social_c"],
+                "geo": [geo],
+                "x": [0.1],
+                "delta_x": [0.1],
+                "delta_y": [0.05],
+                "sigma": [0.02],
+            }
+        )
+
+    with pytest.raises(ValueError, match="no spend in their cell"):
+        effect.add_campaign_lift_test_measurements(lift_row("south"), mmm)
+    effect.add_campaign_lift_test_measurements(lift_row("north"), mmm)
+    assert "nested_media_lift_measurements" in mmm.model.named_vars
 
 
 def test_lift_test_with_per_geo_channel_scale_builds():
