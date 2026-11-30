@@ -108,6 +108,8 @@ from pymc_marketing.mmm.lift_test import (
     assert_valid_lift_rows,
 )
 from pymc_marketing.mmm.scaling import DataDerivedScaling, FixedScaling, VariableScaling
+from pymc_marketing.names import Key
+from pymc_marketing.names.mmm import DatasetVar, Dim, effect_contribution_name
 from pymc_marketing.serialization import serialization
 from pymc_marketing.special_priors import _zero_sum_basis
 
@@ -142,8 +144,8 @@ def _channel_scale_and_campaign_cap(
     channel_total = spend.groupby(channel_of).sum(child_dim)
     if scaling is None:
         scaling = DataDerivedScaling(method="max", dims=())
-    requested = [parent_dim if d == "channel" else d for d in scaling.dims]
-    reduce_dims = ["date", *[d for d in requested if d in channel_total.dims]]
+    requested = [parent_dim if d == Dim.CHANNEL else d for d in scaling.dims]
+    reduce_dims = [Dim.DATE, *[d for d in requested if d in channel_total.dims]]
     reference = channel_total.max(reduce_dims)
     if unscaled:
         scale = xr.ones_like(reference)
@@ -439,7 +441,8 @@ class NestedMediaEffect(DataVarMuEffect):
         p = self.prefix
         channel_coord = str(channel_of.name)
         campaigns = [str(c) for c in spend[self.child_dim].values]
-        scaling = getattr(getattr(mmm, "scaling", None), "channel", None)
+        mmm_scaling = getattr(mmm, "scaling", None)
+        scaling = None if mmm_scaling is None else mmm_scaling.channel
         unscaled = bool(getattr(self.saturation, "requires_unscaled_input", False))
         if unscaled and getattr(mmm, "_channel_scaling_explicit", False):
             warnings.warn(
@@ -585,7 +588,7 @@ class NestedMediaEffect(DataVarMuEffect):
         current = model[var_name].get_value()
         dims = model.named_vars_to_dims[var_name]
         new_shape = tuple(
-            X.sizes["date"] if dim == "date" else size
+            X.sizes[Dim.DATE] if dim == Dim.DATE else size
             for dim, size in zip(dims, current.shape, strict=True)
         )
         warnings.warn(
@@ -637,7 +640,7 @@ class NestedMediaEffect(DataVarMuEffect):
         # nothing divides by zero and it contributes nothing at any spend
         size = (cap + (1 - live)) ** self.rho
         x_rel = x_scaled / size
-        curve = self._built.function(x_rel, dim="date", **shape_params)
+        curve = self._built.function(x_rel, dim=Dim.DATE, **shape_params)
         campaign_contribution = pmd.Deterministic(
             f"{p}_{self.child_dim}_contribution",
             live * size * beta_multiplier * curve,
@@ -650,7 +653,7 @@ class NestedMediaEffect(DataVarMuEffect):
             (campaign_contribution * onehot).sum(dim=self.child_dim),
         )
         return pmd.Deterministic(
-            f"{p}_effect_contribution",
+            effect_contribution_name(p),
             campaign_contribution.sum(dim=self.child_dim),
         )
 
@@ -901,7 +904,7 @@ class NestedMediaEffect(DataVarMuEffect):
         select on exactly the dims it carries, which the lift table must then
         provide as columns. Without a scaler, targets are assumed unscaled.
         """
-        target_scale = getattr(getattr(mmm, "scalers", None), "_target", None)
+        target_scale = getattr(getattr(mmm, "scalers", None), DatasetVar.TARGET, None)
         if target_scale is None:
             return np.ones(len(rows))
         target_scale = xr.DataArray(target_scale)
@@ -930,7 +933,7 @@ class NestedMediaEffect(DataVarMuEffect):
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "NestedMediaEffect":
         """Reconstruct from a dict."""
-        work = {k: v for k, v in data.items() if k != "__type__"}
+        work = {k: v for k, v in data.items() if k != Key.TYPE}
         if isinstance(work.get("saturation"), dict):
             work["saturation"] = serialization.deserialize(work["saturation"])
         return cls(**work)

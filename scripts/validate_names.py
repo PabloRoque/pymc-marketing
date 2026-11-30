@@ -223,6 +223,10 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "date": (_COLUMN + ", or " + _DEFAULT, 12),
         "y": (_DEFAULT, 1),
     },
+    "mmm/nested_media.py": {
+        "channel": (_DEFAULT, 1),
+        "saturation": ("field of the serialized effect", 5),
+    },
     "mmm/optimization_variables.py": {
         "channel": (_DEFAULT, 1),
         "date": (_DEFAULT, 3),
