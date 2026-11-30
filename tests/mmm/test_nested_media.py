@@ -281,12 +281,30 @@ def test_no_amplitude_deterministic_without_amplitude_param():
     assert "nested_media_campaign_contribution" in mmm.model.named_vars
 
 
-def test_multipliers_have_spend_weighted_mean_one_within_channel():
+@pytest.mark.parametrize("flighted", [False, True])
+def test_multipliers_have_spend_weighted_mean_one_within_channel(flighted):
     # the multipliers' spend-weighted arithmetic mean is one in every channel,
     # which is all the channel total can see; the standardised deviations keep
-    # their spend-share-weighted zero sum
-    mmm, _ = _build()
+    # their spend-share-weighted zero sum. A flighted campaign (off for half
+    # the dates) has a spend share below its cap, so the weights must be the
+    # shares, not the caps
+    mmm = _make_mock_mmm()
+    if flighted:
+        spend = mmm.xarray_dataset["campaign_data"]
+        spend.loc[{"campaign": "search_brand", "date": spend["date"][:15]}] = 0.0
+        share = mmm.xarray_dataset["campaign_data"].sum("date")
+        cap = (
+            mmm.xarray_dataset["campaign_data"]
+            .where(mmm.xarray_dataset["campaign_data"] > 0)
+            .mean("date")
+        )
+        assert not np.allclose(
+            (share / share.sum()).values, (cap / cap.sum()).values, rtol=0.05
+        )
+    effect = NestedMediaEffect(child_to_parent=MAPPING)
     with mmm.model:
+        effect.create_data(mmm)
+        effect.create_effect(mmm)
         idata = pm.sample_prior_predictive(draws=13, random_seed=4)
     prior = idata.prior
     spend = mmm.xarray_dataset["campaign_data"].values
@@ -520,18 +538,19 @@ def test_covariate_prior_mean_is_the_trust_dial():
 
 def test_zero_spend_campaign_stays_pinned_with_covariates():
     # a dead campaign keeps share 0, so its covariate row must be zero and its
-    # multiplier one, whatever the platform export says about it
+    # multiplier one, whatever the platform export says about it; search keeps
+    # two live campaigns, so the dead one's multiplier is not 1 by default
     mmm = _make_mock_mmm_with_covariates()
-    mmm.xarray_dataset["campaign_data"].loc[{"campaign": "tv_promo"}] = 0.0
+    mmm.xarray_dataset["campaign_data"].loc[{"campaign": "search_gen"}] = 0.0
     effect = NestedMediaEffect(
         child_to_parent=MAPPING, covariate_var="covariates", gamma_mu=1.0
     )
-    with mmm.model:
+    with mmm.model, pytest.warns(UserWarning, match="no spend"):
         effect.create_data(mmm)
         effect.create_effect(mmm)
     model = mmm.model
     cov = model["nested_media_covariates"].values.eval()
-    dead = CAMPAIGNS.index("tv_promo")
+    dead = CAMPAIGNS.index("search_gen")
     np.testing.assert_array_equal(cov[dead], 0.0)
     (mult_graph,) = model.replace_rvs_by_values([model["nested_media_beta_multiplier"]])
     mult = model.compile_fn(
@@ -1208,9 +1227,8 @@ def test_single_campaign_channel_has_cap_one():
 @pytest.mark.parametrize("rho", [1.0, 0.5])
 def test_zero_spend_campaign_cannot_be_funded(rho):
     # cap 0: the dead campaign contributes nothing even when given spend, so a
-    # forecast or the budget optimizer cannot route money to it. The live mask
-    # is derived from the cap in the graph; a fractional rho is where a wrong
-    # size for the dead campaign would show as a non-finite contribution
+    # forecast or the budget optimizer cannot route money to it. It evaluates
+    # its curve on size 1, not cap 0: at zero spend a size of 0 would give 0/0
     campaigns = ["live_a", "live_b", "dead"]
     rng = np.random.default_rng(9)
     spend = np.column_stack(
@@ -1228,20 +1246,23 @@ def test_zero_spend_campaign_cannot_be_funded(rho):
         effect.create_data(mmm)
         effect.create_effect(mmm)
     assert model["nested_media_campaign_cap"].get_value()[2] == 0.0
-    with model:
-        pm.set_data({"campaign_data": np.full_like(spend, 3.0)})
     (graph,) = model.replace_rvs_by_values(
         [model["nested_media_campaign_contribution"]]
     )
-    contribution = model.compile_fn(
+    contribution_fn = model.compile_fn(
         graph, inputs=model.value_vars, on_unused_input="ignore"
-    )(model.initial_point())
+    )
     axis = model.named_vars_to_dims["nested_media_campaign_contribution"].index(
         "campaign"
     )
-    assert np.all(np.isfinite(contribution))
-    np.testing.assert_array_equal(np.take(contribution, 2, axis=axis), 0.0)
-    assert np.all(np.take(contribution, [0, 1], axis=axis) > 0)
+    # at its training spend of zero, then given spend
+    for new_spend in (spend, np.full_like(spend, 3.0)):
+        with model:
+            pm.set_data({"campaign_data": new_spend})
+        contribution = contribution_fn(model.initial_point())
+        assert np.all(np.isfinite(contribution))
+        np.testing.assert_array_equal(np.take(contribution, 2, axis=axis), 0.0)
+        assert np.all(np.take(contribution, [0, 1], axis=axis) > 0)
 
 
 def test_float_dust_spend_counts_as_no_spend():
