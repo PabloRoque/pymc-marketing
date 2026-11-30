@@ -93,13 +93,11 @@ import numpy as np
 import pandas as pd
 import pymc as pm
 import pymc.dims as pmd
-import pytensor.xtensor as ptx
 import xarray as xr
-from pydantic import Field, InstanceOf, PrivateAttr, field_validator
+from pydantic import Field, InstanceOf, PrivateAttr
 from pymc_extras.prior import Prior
-from pytensor.xtensor.type import XTensorVariable
+from pytensor.xtensor.type import XTensorVariable, as_xtensor
 
-from pymc_marketing.distributions import DimWeightedZeroSumNormal
 from pymc_marketing.mmm.additive_effect import DataVarMuEffect, Model
 from pymc_marketing.mmm.components.saturation import (
     MichaelisMentenSaturation,
@@ -111,6 +109,7 @@ from pymc_marketing.mmm.lift_test import (
 )
 from pymc_marketing.mmm.scaling import DataDerivedScaling, FixedScaling, VariableScaling
 from pymc_marketing.serialization import serialization
+from pymc_marketing.special_priors import _zero_sum_basis
 
 # Scaled spend at or below this counts as zero when sizing campaigns. It is
 # relative to the channel scale, so it is float dust (a residue of a
@@ -180,26 +179,6 @@ def _channel_scale_and_campaign_cap(
     return scale, cap.fillna(0.0)
 
 
-def _live_blocks(
-    campaigns: list[str], channel_of: xr.DataArray, live: xr.DataArray
-) -> dict[str, list[str]]:
-    """Live campaigns (``cap > 0``) of each channel that has at least two.
-
-    Channels keep their first-seen order across all campaigns.
-    """
-    live_by_channel: dict[str, list[str]] = {
-        channel: [] for channel in dict.fromkeys(channel_of.values)
-    }
-    for campaign, channel, is_live in zip(
-        campaigns, channel_of.values, live.values, strict=True
-    ):
-        if is_live:
-            live_by_channel[channel].append(campaign)
-    return {
-        channel: names for channel, names in live_by_channel.items() if len(names) >= 2
-    }
-
-
 def _spend_shares(
     total_spend: xr.DataArray, channel_of: xr.DataArray, child_dim: str
 ) -> xr.DataArray:
@@ -249,7 +228,6 @@ class NestedMediaEffect(DataVarMuEffect):
         Maps each child (campaign) name to its parent (channel) name.  Must
         cover exactly the children present in the data variable's child
         coordinate.  Ragged parents (different child counts) are fine.
-        ``"live"`` is reserved and cannot be a parent name.
     saturation : SaturationTransformation, optional
         Any saturation from :mod:`pymc_marketing.mmm.components.saturation`;
         Michaelis-Menten by default.  Its priors are created at *channel*
@@ -438,9 +416,6 @@ class NestedMediaEffect(DataVarMuEffect):
         pmd.Data(f"{p}_{self.child_dim}_cap", cap.values, dims=tuple(cap.dims))
         pmd.Data(f"{p}_spend_share", share.values, dims=(self.child_dim,))
 
-        if self.zero_sum_multipliers:
-            self._register_zero_sum_blocks(model, campaigns, channel_of, live)
-
         self._register_covariates(mmm, model, share, live, channel_of)
 
     def _prepare_saturation(
@@ -527,22 +502,6 @@ class NestedMediaEffect(DataVarMuEffect):
             dims=(self.child_dim, self.covariate_dim),
         )
 
-    @field_validator("child_to_parent")
-    @classmethod
-    def _parent_names_not_reserved(cls, value: dict[str, str]) -> dict[str, str]:
-        """Reject ``"live"`` as a parent name.
-
-        A parent's live campaigns get the coordinate
-        ``f"{prefix}_{parent}_{child_dim}"``, and the effect reserves
-        ``f"{prefix}_live_{child_dim}"`` for all live campaigns together, so a
-        parent named ``"live"`` would silently share that coordinate.
-        """
-        if "live" in value.values():
-            raise ValueError(
-                '"live" is reserved and cannot be a parent name in child_to_parent'
-            )
-        return value
-
     def _validate_mapping(self, campaigns: list[str], model: pm.Model) -> list[str]:
         """Check the campaign-to-channel map and return the channels in first-seen order."""
         missing = set(campaigns) - set(self.child_to_parent)
@@ -566,76 +525,37 @@ class NestedMediaEffect(DataVarMuEffect):
             )
         return channels
 
-    def _parent_child_dim(self, parent: str) -> str:
-        """Coordinate name of the live children of ``parent``."""
-        return f"{self.prefix}_{parent}_{self.child_dim}"
-
-    def _register_zero_sum_blocks(
-        self,
-        model: pm.Model,
-        campaigns: list[str],
-        channel_of: xr.DataArray,
-        live: xr.DataArray,
-    ) -> None:
-        """Register one coordinate per constrained block and the scatter back to campaigns.
-
-        A block is a channel's live campaigns (``cap > 0``). Dead campaigns
-        stay out so their multiplier is pinned at 1 instead of adding an
-        unidentified free direction, and a channel needs two live campaigns
-        to have any free direction at all. The blocks concatenate along one
-        live-campaign coordinate; an index per campaign gathers them back to
-        the campaign dimension, with dead campaigns pointing at a zero slot.
-        """
-        live_names: list[str] = []
-        for channel, names in _live_blocks(campaigns, channel_of, live).items():
-            sub_dim = self._parent_child_dim(channel)
-            if sub_dim not in model.coords:
-                model.add_coord(sub_dim, names)
-            live_names.extend(names)
-        if not live_names:
-            return
-        live_dim = f"{self.prefix}_live_{self.child_dim}"
-        if live_dim not in model.coords:
-            model.add_coord(live_dim, live_names)
-        # position of each campaign in the live vector; the slot after the
-        # last live campaign holds a zero for campaigns outside every block
-        position = {c: i for i, c in enumerate(live_names)}
-        live_index = np.array([position.get(c, len(live_names)) for c in campaigns])
-        pmd.Data(f"{self.prefix}_live_index", live_index, dims=(self.child_dim,))
-
     def _zero_sum_multiplier(self, model: pm.Model, name: str) -> XTensorVariable:
         """Standardised log-multiplier with a spend-share-weighted zero sum per channel.
 
-        One :class:`~pymc_marketing.distributions.DimWeightedZeroSumNormal`
-        per channel block, weighted by the block's spend shares, concatenated
-        along the live-campaign coordinate and gathered back to the campaign
-        dimension. Campaigns outside every block get zero, i.e. multiplier one;
-        with no block at all every multiplier is pinned at one.
+        One ``Normal`` of free values for all channels, mapped to campaigns by a
+        fixed orthonormal basis whose columns sum to zero weighted by the spend
+        shares within each channel's live campaigns: the distribution of one
+        weighted zero-sum normal per channel. Dead campaigns (``cap`` of 0) each
+        form a group of their own, so they get zero, i.e. multiplier one, as does
+        a channel's only live campaign.
         """
         p = self.prefix
-        live_dim = f"{p}_live_{self.child_dim}"
-        if live_dim not in model.coords:
-            return pmd.Deterministic(
-                f"{p}_{name}", pmd.zeros_like(model[f"{p}_{self.child_dim}_cap"])
-            )
-        campaigns = [str(c) for c in model.coords[self.child_dim]]
-        # spend shares are training constants, which is what the dims
-        # distribution takes; the Data variable keeps them in the trace
+        cap = model[f"{p}_{self.child_dim}_cap"].get_value()
+        # campaign is the last dim of the cap
+        live = cap.reshape(-1, cap.shape[-1]).max(axis=0) > 0
         share = model[f"{p}_spend_share"].get_value()
-        parts = []
-        for channel in model.coords[f"{p}_{self.parent_dim}"]:
-            sub_dim = self._parent_child_dim(channel)
-            if sub_dim not in model.coords:
-                continue
-            idx = [campaigns.index(str(c)) for c in model.coords[sub_dim]]
-            z = DimWeightedZeroSumNormal(
-                f"{p}_{name}_{channel}", weights=share[idx], core_dims=sub_dim
+        parent_idx = model[f"{p}_parent_idx"].get_value()
+        # live campaigns group by channel, each dead campaign alone; codes from 0
+        group = np.where(live, parent_idx, parent_idx.max() + 1 + np.arange(len(live)))
+        codes = np.unique(group, return_inverse=True)[1]
+        # only groups of two or more use the weights; the others just need them positive
+        basis = _zero_sum_basis(codes, np.where(live, share, 1.0))
+        if basis.shape[1] == 0:  # no channel with two live campaigns
+            z = as_xtensor(np.zeros(len(live)), dims=(self.child_dim,))
+        else:
+            free_dim = f"{p}_{name}_free"
+            model.add_coord(free_dim, list(range(basis.shape[1])))
+            raw = pmd.Normal(f"{p}_{name}_raw", 0.0, 1.0, dims=(free_dim,))
+            z = pmd.dot(
+                raw, as_xtensor(basis, dims=(self.child_dim, free_dim)), dim=free_dim
             )
-            parts.append(z.rename({sub_dim: live_dim}))
-        zero_slot = pmd.zeros_like(parts[0].isel({live_dim: slice(0, 1)}))
-        z_live = ptx.concat([*parts, zero_slot], dim=live_dim)
-        gathered = z_live.isel({live_dim: model[f"{p}_live_index"]})
-        return pmd.Deterministic(f"{p}_{name}", gathered)
+        return pmd.Deterministic(f"{p}_{name}", z)
 
     def set_data(self, mmm: Model, model: pm.Model, X: xr.Dataset) -> None:
         """Update ``campaign_data`` for a new prediction window.

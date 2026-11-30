@@ -28,7 +28,7 @@ from pymc_marketing.mmm.components.saturation import (
     MichaelisMentenSaturation,
     TanhSaturation,
 )
-from pymc_marketing.mmm.nested_media import NestedMediaEffect, _live_blocks
+from pymc_marketing.mmm.nested_media import NestedMediaEffect
 from pymc_marketing.serialization import serialization
 
 CAMPAIGNS = ["tv_brand", "tv_promo", "search_gen", "search_brand", "search_promo"]
@@ -137,31 +137,6 @@ def test_register_covariates():
         "covariate",
     )
     assert list(mmm.model.coords["covariate"]) == ["log_impressions", "ctr"]
-
-
-def test_live_blocks():
-    # search_gen is dead, but it still makes search the first channel seen
-    campaigns = ["search_gen", "tv_brand", "tv_promo", "search_brand", "search_promo"]
-    live = xr.DataArray(
-        [False, True, True, True, True], dims="campaign", coords={"campaign": campaigns}
-    )
-    blocks = _live_blocks(campaigns, _channel_of(campaigns), live)
-    assert blocks == {
-        "search": ["search_brand", "search_promo"],
-        "tv": ["tv_brand", "tv_promo"],
-    }
-    assert list(blocks) == ["search", "tv"]
-
-    live[1] = False  # tv drops to one live campaign: no free direction, no block
-    assert _live_blocks(campaigns, _channel_of(campaigns), live) == {
-        "search": ["search_brand", "search_promo"]
-    }
-
-
-def test_parent_named_live_is_rejected():
-    # "live" would share the reserved coordinate of all live campaigns
-    with pytest.raises(ValueError, match='"live" is reserved'):
-        NestedMediaEffect(child_to_parent={"a": "paid", "b": "live"})
 
 
 def test_mapping_mismatch_raises():
@@ -376,7 +351,6 @@ def test_campaign_dim_need_not_be_last():
                 "channel_scale",
                 "campaign_cap",
                 "spend_share",
-                "live_index",
             ]
         }
 
@@ -407,15 +381,10 @@ def test_single_campaign_channel_fully_pooled():
         idata = pm.sample_prior_predictive(draws=7, random_seed=5)
     mult = idata.prior["nested_media_beta_multiplier"].sel(campaign="solo_camp")
     np.testing.assert_allclose(mult.values, 1.0, atol=1e-12)
-    # only the two-campaign channel gets a constrained variable
-    assert "nested_media_z_beta_tv" not in model.named_vars
-    assert model["nested_media_z_beta_search"].type.dims == (
-        "nested_media_search_campaign",
-    )
-    assert list(model.coords["nested_media_search_campaign"]) == [
-        "search_a",
-        "search_b",
-    ]
+    # only the two-campaign channel has a free direction
+    assert len(model.coords["nested_media_z_beta_free"]) == 1
+    z = idata.prior["nested_media_z_beta"]
+    np.testing.assert_allclose(z.sel(campaign="solo_camp").values, 0.0, atol=1e-12)
 
 
 def test_serialization_roundtrip():
@@ -1245,7 +1214,11 @@ def test_float_dust_campaign_is_dead_everywhere():
         idata = pm.sample_prior_predictive(draws=20, random_seed=4)
 
     assert model["nested_media_spend_share"].get_value()[2] > 0
-    assert list(model.coords["nested_media_ch_campaign"]) == ["a", "b"]
+    # only a and b enter the channel's zero sum: one free value, none for dust
+    assert len(model.coords["nested_media_z_beta_free"]) == 1
+    np.testing.assert_array_equal(
+        idata.prior["nested_media_z_beta"].sel(campaign="dust"), 0.0
+    )
     assert model["nested_media_covariates"].get_value()[2, 0] == 0.0
     mult = idata.prior["nested_media_beta_multiplier"]
     np.testing.assert_array_equal(mult.sel(campaign="dust"), 1.0)
@@ -1253,6 +1226,39 @@ def test_float_dust_campaign_is_dead_everywhere():
     share = model["nested_media_spend_share"].get_value()[:2]
     live_mean = mult.sel(campaign=["a", "b"]).values @ share / share.sum()
     np.testing.assert_allclose(live_mean, 1.0, rtol=1e-12)
+
+
+def test_channel_with_only_dead_campaigns_next_to_a_live_one():
+    # the dead channel's code must not leave a gap in the zero-sum groups
+    campaigns = ["dead_a", "live_a", "dead_b", "live_b", "live_c"]
+    mapping = {"dead_a": "old", "dead_b": "old", "live_a": "ch"}
+    mapping |= {"live_b": "ch", "live_c": "ch"}
+    rng = np.random.default_rng(12)
+    spend = np.zeros((25, 5))
+    spend[:, [1, 3, 4]] = rng.gamma(2.0, 1.0, (25, 3)) * [3.0, 1.0, 0.2]
+    dates = pd.date_range("2025-01-01", periods=25, freq="W-MON")
+    ds = xr.Dataset(
+        {"campaign_data": (("date", "campaign"), spend)},
+        coords={"date": dates, "campaign": campaigns},
+    )
+    model = pm.Model(coords={"date": dates, "campaign": campaigns})
+    mmm = type("MockMMM", (), {"dims": (), "model": model, "xarray_dataset": ds})()
+    effect = NestedMediaEffect(child_to_parent=mapping)
+    with model, pytest.warns(UserWarning, match="no spend"):
+        effect.create_data(mmm)
+        effect.create_effect(mmm)
+        idata = pm.sample_prior_predictive(draws=50, random_seed=3)
+
+    assert len(model.coords["nested_media_z_beta_free"]) == 2
+    z = idata.prior["nested_media_z_beta"]
+    mult = idata.prior["nested_media_beta_multiplier"]
+    np.testing.assert_array_equal(z.sel(campaign=["dead_a", "dead_b"]), 0.0)
+    np.testing.assert_array_equal(mult.sel(campaign=["dead_a", "dead_b"]), 1.0)
+    live = ["live_a", "live_b", "live_c"]
+    share = model["nested_media_spend_share"].get_value()[[1, 3, 4]]
+    np.testing.assert_allclose(z.sel(campaign=live).values @ share, 0.0, atol=1e-12)
+    np.testing.assert_allclose(mult.sel(campaign=live).values @ share, 1.0, rtol=1e-12)
+    assert np.isfinite(mult.values).all()
 
 
 def test_zero_spend_campaign_pinned():
@@ -1275,8 +1281,10 @@ def test_zero_spend_campaign_pinned():
         effect.create_effect(mmm)
         idata = pm.sample_prior_predictive(draws=7, random_seed=2)
     # only the two live campaigns enter the channel's constraint
-    assert "dead" not in model.coords["nested_media_ch_campaign"]
-    assert len(model.coords["nested_media_ch_campaign"]) == 2
+    assert len(model.coords["nested_media_z_beta_free"]) == 1
+    np.testing.assert_array_equal(
+        idata.prior["nested_media_z_beta"].sel(campaign="dead"), 0.0
+    )
     # the dead campaign's multiplier is pinned to the pooled value
     mult = idata.prior["nested_media_beta_multiplier"].sel(campaign="dead")
     np.testing.assert_allclose(mult.values, 1.0, atol=1e-12)
