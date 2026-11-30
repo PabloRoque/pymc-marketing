@@ -287,7 +287,10 @@ class NestedMediaEffect(DataVarMuEffect):
         dominant campaign of a channel is pinned close to the channel (for a
         90/5/3/2 split about 15x tighter than its siblings), and
         ``tau_beta_sigma`` is therefore not "the campaign multiplier scale"
-        for every campaign.
+        for every campaign.  One pooling strength ``tau_beta`` is shared by
+        all channels, and one coefficient per covariate (``gamma``) likewise,
+        so a covariate means the same thing in every channel.  Both are
+        modelling assumptions.
     rho : float
         Exponent tying each campaign's curve to its size (``cap_c``, the
         campaign's mean active spend relative to its channel's; 1 for a
@@ -297,13 +300,21 @@ class NestedMediaEffect(DataVarMuEffect):
         With ``NoSaturation`` the size cancels out of the curve, so ``rho``
         has no effect.
     zero_sum_multipliers : bool
-        When True (default), the campaigns' standardised log-deviations are
-        constrained to a *spend-share-weighted* zero sum within each channel,
-        so they have a unique position.  Whatever the setting, the
-        multipliers themselves are normalised to a spend-weighted arithmetic
-        mean of one within each channel: the channel amplitude is then the
-        channel's spend-weighted average efficiency and, at proportional
-        spend, the campaign layer cannot move the channel contribution.
+        Whatever the setting, the multipliers are normalised to a
+        spend-weighted arithmetic mean of one within each channel: the
+        channel amplitude is then the channel's spend-weighted average
+        efficiency and, at proportional spend, the campaign layer cannot move
+        the channel contribution.  That normalisation is the channel
+        constraint, and it cannot see a shift of all of a channel's
+        log-deviations together.  When True (default), the campaigns'
+        standardised log-deviations get a *spend-share-weighted* zero sum
+        within each channel, which removes that shift; when False they are
+        i.i.d. ``Normal`` and the shift is left to the prior.  The weighting
+        is a prior choice, not part of the constraint: it pins the dominant
+        campaign close to its channel (see ``tau_beta_sigma``), so its
+        deviation does not drag its siblings' multipliers through the
+        normalisation, as it would under a plain zero sum, where the small
+        campaigns must offset whatever the dominant one does.
         Channels with a single campaign get multiplier 1 (fully pooled)
         automatically. Campaigns with zero historical spend get cap 0 and
         multiplier 1: they contribute nothing at any spend, and no evidence
