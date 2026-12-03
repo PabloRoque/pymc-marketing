@@ -25,6 +25,7 @@ from pytensor.xtensor.type import XTensorVariable
 
 import pymc_marketing.mmm.components.saturation as saturation_module
 from pymc_marketing.mmm.components.saturation import (
+    GeneralizedParetoSaturation,
     LogisticSaturation,
     MichaelisMentenSaturation,
     RootSaturation,
@@ -370,6 +371,7 @@ class TestSaturationRoundtrips:
         "pymc_marketing.mmm.components.saturation.LogisticSaturation",
         "pymc_marketing.mmm.components.saturation.TanhSaturation",
         "pymc_marketing.mmm.components.saturation.TanhSaturationBaselined",
+        "pymc_marketing.mmm.components.saturation.GeneralizedParetoSaturation",
         "pymc_marketing.mmm.components.saturation.HillSaturation",
         "pymc_marketing.mmm.components.saturation.HillSaturationSigmoid",
         "pymc_marketing.mmm.components.saturation.MichaelisMentenSaturation",
@@ -413,3 +415,73 @@ def test_sample_response_takes_an_input_of_any_dimensions() -> None:
         expected,
         rtol=1e-12,
     )
+
+
+def test_generalized_pareto_xi_one_matches_michaelis_menten() -> None:
+    x = as_xtensor(np.linspace(0.0, 4.0, 41), dims=("date",))
+    y = GeneralizedParetoSaturation().function(x, lam=2.0, xi=1.0, beta=3.0)
+    expected = MichaelisMentenSaturation().function(x, alpha=3.0, lam=0.5)
+    np.testing.assert_allclose(y.eval(), expected.eval(), rtol=1e-12, atol=1e-15)
+
+
+def simulate_reach(
+    xi: float, rng: np.random.Generator, n_people: int = 20_000, n_periods: int = 52
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reach of a negative binomial audience (Gamma-mixed Poisson with shape 1 / xi)."""
+    if xi == 0:
+        rate = np.ones(n_people)
+    else:
+        rate = rng.gamma(1 / xi, xi, size=n_people)
+    impressions_per_person = np.exp(rng.normal(0.0, 0.4, size=n_periods))
+    exposures = rng.poisson(rate[None, :] * impressions_per_person[:, None])
+    return impressions_per_person, (exposures > 0).mean(axis=1)
+
+
+class TestTailPriorFromReach:
+    @pytest.mark.parametrize("xi", [0.0, 0.5, 2.0])
+    def test_recovers_tail_index(self, xi) -> None:
+        m, reach = simulate_reach(xi, np.random.default_rng(0))
+        prior = GeneralizedParetoSaturation.tail_prior_from_reach(m, reach)
+        assert prior.distribution == "TruncatedNormal"
+        assert prior.parameters["lower"] == 0
+        np.testing.assert_allclose(prior.parameters["mu"], xi, atol=0.06)
+        assert prior.parameters["sigma"] == 0.1
+
+    def test_sigma_floor(self) -> None:
+        m, reach = simulate_reach(1.0, np.random.default_rng(1))
+        prior = GeneralizedParetoSaturation.tail_prior_from_reach(
+            m, reach, sigma_floor=0.3
+        )
+        assert prior.parameters["sigma"] == 0.3
+
+    def test_several_channels(self) -> None:
+        rng = np.random.default_rng(2)
+        columns = [simulate_reach(xi, rng) for xi in (0.0, 2.0)]
+        m = np.stack([c[0] for c in columns], axis=1)
+        reach = np.stack([c[1] for c in columns], axis=1)
+        prior = GeneralizedParetoSaturation.tail_prior_from_reach(
+            m, reach, dims="channel"
+        )
+        assert prior.dims == ("channel",)
+        one_by_one = [
+            GeneralizedParetoSaturation.tail_prior_from_reach(*c).parameters["mu"]
+            for c in columns
+        ]
+        np.testing.assert_allclose(prior.parameters["mu"], one_by_one, rtol=1e-10)
+        np.testing.assert_allclose(prior.parameters["mu"], [0.0, 2.0], atol=0.1)
+        saturation = GeneralizedParetoSaturation(priors={"xi": prior})
+        with pm.Model(coords={"channel": ["a", "b"]}):
+            saturation.apply(as_xtensor(np.ones((3, 2)), dims=("date", "channel")))
+
+    @pytest.mark.parametrize(
+        "m, reach, match",
+        [
+            pytest.param([1.0, 2.0], [0.5], "same shape", id="shape"),
+            pytest.param([1.0], [0.5], "two periods", id="one-period"),
+            pytest.param([1.0, 2.0], [0.5, 1.0], r"\[0, 1\)", id="reach-one"),
+            pytest.param([0.4, 2.0], [0.5, 0.6], "frequency below one", id="freq"),
+        ],
+    )
+    def test_rejects_invalid_input(self, m, reach, match) -> None:
+        with pytest.raises(ValueError, match=match):
+            GeneralizedParetoSaturation.tail_prior_from_reach(m, reach)

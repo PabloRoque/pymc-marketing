@@ -26,12 +26,14 @@ from pytensor.xtensor.type import XTensorVariable
 from xarray import DataArray
 
 from pymc_marketing.mmm.transformers import (
+    GENERALIZED_PARETO_XI_EPS,
     ConvMode,
     TanhSaturationParameters,
     WeibullType,
     batched_convolution,
     binomial_adstock,
     delayed_adstock,
+    generalized_pareto_saturation,
     geometric_adstock,
     hill_function,
     hill_saturation_sigmoid,
@@ -1043,3 +1045,94 @@ class TestTransformersComposition:
         zs = np.concatenate([z_t.eval()[..., None] for z_t in z_tensors], axis=1)
         assert zs.shape == x.shape
         np.testing.assert_almost_equal(actual=z, desired=zs, decimal=12)
+
+
+class TestGeneralizedParetoSaturation:
+    x = np.linspace(0.0, 5.0, 51)
+
+    def evaluate(self, x, lam, xi):
+        return generalized_pareto_saturation(
+            as_xtensor(np.asarray(x), dims=("x",)), lam, xi
+        ).eval()
+
+    @pytest.mark.parametrize("lam", [0.5, 2.0])
+    def test_xi_one_is_michaelis_menten(self, lam):
+        np.testing.assert_allclose(
+            self.evaluate(self.x, lam, 1.0),
+            michaelis_menten(as_xtensor(self.x, dims=("x",)), 1.0, 1 / lam).eval(),
+            rtol=1e-12,
+            atol=1e-15,
+        )
+
+    @pytest.mark.parametrize("lam", [0.5, 2.0])
+    def test_xi_zero_is_exponential_saturation(self, lam):
+        np.testing.assert_allclose(
+            self.evaluate(self.x, lam, 0.0), -np.expm1(-lam * self.x), rtol=1e-12
+        )
+
+    def test_matches_generalized_pareto_cdf(self):
+        for xi in [0.3, 1.5, 4.0]:
+            np.testing.assert_allclose(
+                self.evaluate(self.x, 2.0, xi),
+                sp.stats.genpareto(c=xi, scale=1 / 2.0).cdf(self.x),
+                rtol=1e-10,
+            )
+
+    def test_continuous_across_series_cutoff(self):
+        below = self.evaluate(self.x, 2.0, 0.999 * GENERALIZED_PARETO_XI_EPS)
+        above = self.evaluate(self.x, 2.0, 1.001 * GENERALIZED_PARETO_XI_EPS)
+        np.testing.assert_allclose(below, above, atol=1e-10)
+
+    @pytest.mark.parametrize("xi", [0.0, 0.5, 1.0, 3.0])
+    def test_starts_at_zero_with_slope_lam_and_stays_below_one(self, xi):
+        y = self.evaluate(self.x, 2.0, xi)
+        assert y[0] == 0.0
+        assert np.all(np.diff(y) > 0)
+        assert np.all(y < 1.0)
+        slope = self.evaluate([1e-7], 2.0, xi)[0] / 1e-7
+        np.testing.assert_allclose(slope, 2.0, rtol=1e-5)
+
+    @pytest.mark.parametrize("xi", [0.5, 2.0])
+    def test_tail_decays_as_power_law(self, xi):
+        """1 - f(x) decays like x ** (-1 / xi), so its log-log slope tends to -1 / xi."""
+        x = np.array([1e3, 1e4])
+        tail = 1.0 - self.evaluate(x, 1.0, xi)
+        slope = np.diff(np.log(tail)) / np.diff(np.log(x))
+        np.testing.assert_allclose(slope, -1 / xi, rtol=2e-3)
+
+    def test_xi_gradient_continuous_through_zero(self):
+        """The gradient in xi does not jump at zero or at the series cutoff."""
+        with pymc.Model(coords={"obs": np.arange(5)}) as m:
+            xi = pmd.Flat("xi", dims=())
+            mu = generalized_pareto_saturation(
+                pmd.as_xtensor(np.linspace(0.0, 3.0, 5), dims=("obs",)), 2.0, xi
+            )
+            pmd.Normal(
+                "resid",
+                mu=mu,
+                sigma=pmd.as_xtensor(0.1, dims=()),
+                observed=pmd.as_xtensor(np.full(5, 0.4), dims=("obs",)),
+                dims=("obs",),
+            )
+            dlogp = m.compile_dlogp(jacobian=False)
+        values = [0.0, 0.5, 2.0, 10.0]
+        grads = [dlogp({"xi": v * GENERALIZED_PARETO_XI_EPS})[0] for v in values]
+        assert np.all(np.isfinite(grads))
+        assert grads[0] != 0.0
+        np.testing.assert_allclose(grads, grads[0], rtol=1e-4)
+
+    def test_broadcasts_parameters_by_dim_name(self):
+        x = np.array([[0.0, 1.0], [2.0, 0.5], [1.0, 3.0]])
+        lam, xi = np.array([1.0, 3.0]), np.array([0.0, 2.0])
+        expected = np.stack(
+            [self.evaluate(x[:, i], lam[i], xi[i]) for i in range(2)], axis=1
+        )
+        for dims, values in [(("date", "channel"), x), (("channel", "date"), x.T)]:
+            y = generalized_pareto_saturation(
+                as_xtensor(values, dims=dims),
+                as_xtensor(lam, dims=("channel",)),
+                as_xtensor(xi, dims=("channel",)),
+            )
+            np.testing.assert_allclose(
+                y.transpose("date", "channel").eval(), expected, rtol=1e-12
+            )

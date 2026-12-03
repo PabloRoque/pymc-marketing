@@ -1041,6 +1041,101 @@ def michaelis_menten(
     return alpha * x / (lam + x)
 
 
+GENERALIZED_PARETO_XI_EPS = 1e-6
+"""Below this tail index, :func:`generalized_pareto_saturation` uses a series in ``xi``."""
+
+
+def generalized_pareto_saturation(
+    x: XTensorLike,
+    lam: XTensorLike,
+    xi: XTensorLike,
+) -> XTensorVariable:
+    r"""Generalized Pareto saturation: a concave curve with a tunable tail.
+
+    .. math::
+
+        f(x) = 1 - \left(1 + \xi \lambda x\right)^{-1/\xi},
+        \qquad f(x) = 1 - e^{-\lambda x} \text{ when } \xi = 0.
+
+    The curve is the cumulative distribution function of the generalized Pareto
+    distribution. It starts at zero with slope :math:`\lambda` and approaches one.
+    The tail index :math:`\xi \ge 0` sets how fast it gets there:
+
+    - :math:`\xi = 0` gives exponential saturation, the fastest approach.
+    - :math:`\xi = 1` gives the Michaelis-Menten curve :math:`x / (1/\lambda + x)`.
+    - Larger :math:`\xi` gives a heavier tail, with :math:`1 - f(x)` decaying
+      like :math:`x^{-1/\xi}`.
+
+    The tail index is invariant to rescaling :math:`x`: rescaling the input only
+    rescales :math:`\lambda`.
+
+    If exposures across an audience follow a negative binomial distribution with
+    shape :math:`k` (a Poisson process whose rate varies between people as a Gamma
+    distribution), the share of the audience reached at least once, as a function
+    of impressions per person, is this curve with :math:`\xi = 1/k` [1]_. The tail
+    index is then the squared coefficient of variation of exposure rates across
+    the audience.
+
+    .. plot::
+        :context: close-figs
+
+        import matplotlib.pyplot as plt
+        import numpy as np
+        import pytensor.tensor as pt
+        import pytensor.xtensor as ptx
+        from pymc_marketing.mmm.transformers import generalized_pareto_saturation
+
+        x_np = np.linspace(0, 5, 200)
+        x = ptx.as_xtensor(pt.as_tensor_variable(x_np), dims=("x",))
+        for xi in [0.0, 0.5, 1.0, 2.0, 4.0]:
+            y = generalized_pareto_saturation(x, lam=1.0, xi=xi).eval()
+            plt.plot(x_np, y, label=f"xi = {xi}")
+        plt.xlabel("x")
+        plt.ylabel("f(x)")
+        plt.legend()
+        plt.show()
+
+    Parameters
+    ----------
+    x : tensor
+        Input tensor, for example spend or impressions per person. Must be
+        non-negative.
+    lam : float or tensor
+        Slope at zero. Must be positive. A tensor with dims, such as a per-channel
+        ``("channel",)`` value, is matched to ``x`` by dimension name.
+    xi : float or tensor
+        Tail index. Must be non-negative. Below ``GENERALIZED_PARETO_XI_EPS`` the
+        curve is evaluated through a series expansion, so it stays smooth through
+        ``xi = 0``. Matched to ``x`` by dimension name.
+
+    Returns
+    -------
+    tensor
+        Saturated input, in :math:`[0, 1)`.
+
+    References
+    ----------
+    .. [1] Danaher, P. J. (2007). "Modeling Page Views Across Multiple Websites with
+       an Application to Internet Reach and Frequency Prediction." *Marketing
+       Science*, 26(3), 422-437. The negative binomial model of exposure counts goes
+       back to Ehrenberg, A. S. C. (1959). "The Pattern of Consumer Purchases."
+       *Journal of the Royal Statistical Society, Series C*, 8(1), 26-41.
+
+    """
+    x = as_xtensor(x)
+    lam = as_xtensor(lam)
+    xi = as_xtensor(xi)
+    u = lam * x
+    # log1p(xi * u) / xi divides by zero at xi == 0. Near zero use its series,
+    # u - xi u^2 / 2 + xi^2 u^3 / 3, which keeps the value and the gradient in xi
+    # continuous; ``xi_safe`` keeps the unused branch finite.
+    near_zero = xi < GENERALIZED_PARETO_XI_EPS
+    xi_safe = ptx.where(near_zero, 1.0, xi)
+    series = u - xi * u**2 / 2 + xi**2 * u**3 / 3
+    exponent = ptx.where(near_zero, series, ptx.math.log1p(xi_safe * u) / xi_safe)
+    return -ptx.math.expm1(-exponent)
+
+
 def hill_function(
     x: XTensorLike, slope: XTensorLike, kappa: XTensorLike
 ) -> XTensorVariable:

@@ -27,8 +27,9 @@ transformer does not take, so the curve can reach a value other than the bounded
 range of the transformer:
 
 - :class:`LogisticSaturation`, :class:`InverseScaledLogisticSaturation`,
-  :class:`TanhSaturationBaselined`, :class:`HillSaturation`, :class:`RootSaturation`,
-  and :class:`NoSaturation` multiply the output by ``beta``.
+  :class:`TanhSaturationBaselined`, :class:`GeneralizedParetoSaturation`,
+  :class:`HillSaturation`, :class:`RootSaturation`, and :class:`NoSaturation`
+  multiply the output by ``beta``.
 - :class:`MichaelisMentenSaturation`, :class:`TanhSaturation`, and
   :class:`HillSaturationSigmoid` do not add an extra parameter because the underlying
   function already exposes the asymptote (``alpha``, ``b``, or ``sigma``).
@@ -96,16 +97,20 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import xarray as xr
 from pydantic import Field, InstanceOf, validate_call
 from pymc_extras.prior import Prior
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor import math as ptxm
+from scipy.optimize import curve_fit
 
 from pymc_marketing.mmm.components.base import (
     Transformation,
 )
 from pymc_marketing.mmm.transformers import (
+    GENERALIZED_PARETO_XI_EPS,
+    generalized_pareto_saturation,
     hill_function,
     hill_saturation_sigmoid,
     inverse_scaled_logistic_saturation,
@@ -448,6 +453,187 @@ class MichaelisMentenSaturation(SaturationTransformation):
         "alpha": Prior("Gamma", mu=2, sigma=1),
         "lam": Prior("HalfNormal", sigma=1),
     }
+
+
+def _generalized_pareto_np(x: np.ndarray, xi: float) -> np.ndarray:
+    """Evaluate the generalized Pareto curve with unit slope in NumPy."""
+    if xi < GENERALIZED_PARETO_XI_EPS:
+        return -np.expm1(-(x - xi * x**2 / 2 + xi**2 * x**3 / 3))
+    return -np.expm1(-np.log1p(xi * x) / xi)
+
+
+@serialization.register
+class GeneralizedParetoSaturation(SaturationTransformation):
+    r"""Saturation whose tail can be set from outside the sales data.
+
+    Calls :func:`pymc_marketing.mmm.transformers.generalized_pareto_saturation` and
+    multiplies it by ``beta``:
+
+    .. math::
+
+        f(x) = \beta \left(1 - \left(1 + \xi \lambda x\right)^{-1/\xi}\right)
+
+    ``xi = 0`` is exponential saturation and ``xi = 1`` is
+    :class:`MichaelisMentenSaturation`, so one parameter moves between the two and
+    beyond them to heavier tails.
+
+    The tail index decides how the curve extrapolates beyond the spend observed
+    so far: marginal returns, the spend at which marginal ROAS falls below a
+    target, and the response to budgets far from history. Curves with different
+    ``xi`` that pass through the same points fit sales data almost equally well,
+    so the data barely move ``xi`` away from its prior. Set ``xi`` from a
+    measurement instead. If response follows reach, a channel's reach curve gives
+    it: see :meth:`tail_prior_from_reach`. Without such a measurement, treat
+    ``xi`` as a scenario and compare decisions across a few values.
+
+    Parameters
+    ----------
+    lam : tensor
+        Slope at zero, in units of the (scaled) channel input. Default prior:
+        ``Prior("Gamma", alpha=3, beta=1)``.
+    xi : tensor
+        Tail index, non-negative. Default prior: ``Prior("Gamma", mu=1, sigma=0.5)``,
+        centred on Michaelis-Menten.
+    beta : tensor
+        Asymptote of the response. Default prior: ``Prior("HalfNormal", sigma=2)``.
+
+    .. plot::
+        :context: close-figs
+
+        import matplotlib.pyplot as plt
+        import numpy as np
+        from pymc_marketing.mmm import GeneralizedParetoSaturation
+
+        rng = np.random.default_rng(0)
+
+        saturation = GeneralizedParetoSaturation()
+        prior = saturation.sample_prior(random_seed=rng)
+        curve = saturation.sample_curve(prior)
+        saturation.plot_curve(curve, random_seed=rng)
+        plt.show()
+
+    """
+
+    amplitude_param = "beta"
+
+    def function(self, x, lam, xi, beta, *, dim: str | None = None):
+        """Generalized Pareto saturation function."""
+        return beta * generalized_pareto_saturation(x, lam, xi)
+
+    default_priors = {
+        "lam": Prior("Gamma", alpha=3, beta=1),
+        "xi": Prior("Gamma", mu=1, sigma=0.5),
+        "beta": Prior("HalfNormal", sigma=2),
+    }
+
+    @staticmethod
+    def tail_prior_from_reach(
+        impressions_per_person: npt.ArrayLike,
+        reach: npt.ArrayLike,
+        *,
+        sigma_floor: float = 0.1,
+        dims: str | tuple[str, ...] | None = None,
+    ) -> Prior:
+        r"""Build a prior for ``xi`` from a reach curve.
+
+        If exposures follow a negative binomial distribution across the audience,
+        reach as a share of the audience, at :math:`m` impressions per person, is
+
+        .. math::
+
+            R(m) = 1 - \left(1 + \xi m\right)^{-1/\xi}
+
+        with the same tail index as the saturation curve. The tail index does not
+        depend on the units of the input, so a value fitted on impressions carries
+        over to spend when the cost per impression is roughly constant.
+
+        Platforms report reach and average frequency (impressions divided by
+        reach) per period, so ``impressions_per_person = reach * frequency``.
+
+        Parameters
+        ----------
+        impressions_per_person : array-like
+            Impressions divided by the size of the target audience, one value per
+            period. Shape ``(n_periods,)`` for one channel or
+            ``(n_periods, n_channels)``.
+        reach : array-like
+            Share of the target audience reached at least once in the same
+            periods, in ``[0, 1)``. Same shape as ``impressions_per_person``.
+        sigma_floor : float, default 0.1
+            Smallest standard deviation of the returned prior. Reach data describe
+            exposure, not response, so the fitted standard error alone overstates
+            what they say about the sales curve.
+        dims : str or tuple of str, optional
+            Dims of the returned prior, for example ``"channel"`` when fitting
+            several channels at once.
+
+        Returns
+        -------
+        Prior
+            ``TruncatedNormal`` prior on ``xi``, centred on the least-squares fit,
+            truncated at zero.
+
+        Raises
+        ------
+        ValueError
+            If the shapes differ, fewer than two periods are given, reach is
+            outside ``[0, 1)``, or reach exceeds impressions per person (frequency
+            below one).
+
+        Examples
+        --------
+        .. code-block:: python
+
+            import numpy as np
+            from pymc_marketing.mmm import GeneralizedParetoSaturation
+
+            reach = np.array([0.31, 0.42, 0.50, 0.57])
+            frequency = np.array([1.4, 1.7, 2.0, 2.4])
+            xi_prior = GeneralizedParetoSaturation.tail_prior_from_reach(
+                reach * frequency, reach
+            )
+            saturation = GeneralizedParetoSaturation(priors={"xi": xi_prior})
+
+        """
+        m = np.asarray(impressions_per_person, dtype=float)
+        r = np.asarray(reach, dtype=float)
+        if m.shape != r.shape:
+            raise ValueError(
+                f"impressions_per_person and reach must have the same shape, "
+                f"got {m.shape} and {r.shape}."
+            )
+        if m.ndim not in (1, 2) or m.shape[0] < 2:
+            raise ValueError(
+                "Expected shape (n_periods,) or (n_periods, n_channels) with at "
+                f"least two periods, got {m.shape}."
+            )
+        if np.any(r < 0) or np.any(r >= 1):
+            raise ValueError("reach must be a share of the audience in [0, 1).")
+        if np.any(r > m):
+            raise ValueError(
+                "reach cannot exceed impressions per person (frequency below one)."
+            )
+
+        def fit(m_col: np.ndarray, r_col: np.ndarray) -> tuple[float, float]:
+            (xi_hat,), cov = curve_fit(
+                _generalized_pareto_np, m_col, r_col, p0=[1.0], bounds=(0.0, 50.0)
+            )
+            return float(xi_hat), float(np.sqrt(cov[0, 0]))
+
+        columns = m.reshape(m.shape[0], -1).T, r.reshape(r.shape[0], -1).T
+        fits = np.array(
+            [fit(m_col, r_col) for m_col, r_col in zip(*columns, strict=True)]
+        )
+        mu, sigma = fits[:, 0], np.maximum(fits[:, 1], sigma_floor)
+        if m.ndim == 1:
+            return Prior(
+                "TruncatedNormal", mu=mu[0], sigma=sigma[0], lower=0, dims=dims
+            )
+        if dims is not None:
+            dims_tuple = (dims,) if isinstance(dims, str) else tuple(dims)
+            mu = xr.DataArray(mu, dims=dims_tuple)
+            sigma = xr.DataArray(sigma, dims=dims_tuple)
+        return Prior("TruncatedNormal", mu=mu, sigma=sigma, lower=0, dims=dims)
 
 
 @serialization.register

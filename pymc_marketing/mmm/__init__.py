@@ -39,6 +39,7 @@ from pymc_marketing.mmm.components.adstock import (
     WeibullPDFAdstock,
 )
 from pymc_marketing.mmm.components.saturation import (
+    GeneralizedParetoSaturation,
     HillSaturation,
     HillSaturationSigmoid,
     InverseScaledLogisticSaturation,
@@ -124,6 +125,7 @@ __all__ = [
     "EstimandLabel",
     "FancyLinearRegression",
     "FixedScaling",
+    "GeneralizedParetoSaturation",
     "GeometricAdstock",
     "HSGPPeriodic",
     "HillSaturation",
