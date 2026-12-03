@@ -87,14 +87,14 @@ Design notes
 
 import warnings
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
 import pymc as pm
 import pymc.dims as pmd
 import xarray as xr
-from pydantic import Field, InstanceOf
+from pydantic import Field, InstanceOf, field_validator
 from pymc_extras.prior import Prior
 from pytensor.xtensor.type import XTensorVariable, as_xtensor
 
@@ -105,7 +105,9 @@ from pymc_marketing.mmm.components.saturation import (
 )
 from pymc_marketing.mmm.lift_test import (
     add_saturation_observations,
+    assert_is_subset,
     assert_valid_lift_rows,
+    exact_row_indices,
 )
 from pymc_marketing.mmm.scaling import DataDerivedScaling, FixedScaling, VariableScaling
 from pymc_marketing.names import Key
@@ -259,8 +261,11 @@ class NestedMediaEffect(DataVarMuEffect):
         cover exactly the children present in the data variable's child
         coordinate.  Ragged parents (different child counts) are fine.
     saturation : SaturationTransformation, optional
-        Any saturation from :mod:`pymc_marketing.mmm.components.saturation`;
-        Michaelis-Menten by default.  Its priors are created at *channel*
+        Any saturation from :mod:`pymc_marketing.mmm.components.saturation`
+        that declares an amplitude parameter (``amplitude_param``; all but
+        ``TanhSaturation``, for which ``TanhSaturationBaselined`` is the
+        alternative): each campaign's size and efficiency multiplier scale
+        that amplitude.  Michaelis-Menten by default.  Its priors are created at *channel*
         level, with dims defaulting to the MMM's dims plus the effect's
         channel coordinate, as for the MMM's own saturation, and gathered
         to campaigns; its amplitude parameter is the channel capacity in
@@ -415,6 +420,26 @@ class NestedMediaEffect(DataVarMuEffect):
 
     model_config = {"arbitrary_types_allowed": True}
 
+    @field_validator("saturation")
+    @classmethod
+    def _saturation_has_an_amplitude(
+        cls, saturation: SaturationTransformation
+    ) -> SaturationTransformation:
+        """Require a saturation linear in an amplitude parameter, which carries each campaign's size and multiplier."""
+        if saturation.amplitude_param is None:
+            raise ValueError(
+                f"{type(saturation).__name__} has no amplitude parameter "
+                "(amplitude_param), which the effect scales by each campaign's "
+                "size and efficiency multiplier. Use a saturation that declares "
+                "one, e.g. TanhSaturationBaselined instead of TanhSaturation."
+            )
+        return saturation
+
+    @property
+    def _amplitude_param(self) -> str:
+        """The saturation's amplitude parameter, which the validator requires."""
+        return cast(str, self.saturation.amplitude_param)
+
     def create_data(self, mmm: Model) -> None:
         """Register campaign spend plus the static index, scale and share data.
 
@@ -454,12 +479,20 @@ class NestedMediaEffect(DataVarMuEffect):
         super().create_data(mmm)
 
         scale, cap = self._scale_and_cap(mmm, spend, channel_of, channels)
-        total_spend = spend.sum([d for d in spend.dims if d != self.child_dim])
-        share = _spend_shares(total_spend, channel_of, self.child_dim)
-        # one notion of a live campaign everywhere: positive cap in some model
-        # dim, as create_effect uses; spend below float dust has cap 0 but a
-        # positive share, so the share must not decide it
+        # liveness is decided here, once, from the cap: spend below float dust
+        # has cap 0 but a positive share, so the share must not decide it. A
+        # campaign is live in a cell where its cap is positive, and live
+        # overall where it is live in some cell; a dead campaign gets share 0
         live = cap.max([d for d in cap.dims if d != self.child_dim]) > 0
+        total_spend = spend.sum([d for d in spend.dims if d != self.child_dim])
+        share = _spend_shares(total_spend, channel_of, self.child_dim).where(live, 0.0)
+        # the campaign curve is the channel curve scaled by size on both axes;
+        # a dead cell has size 0 (no output) and divides its spend by the
+        # channel scale alone, so nothing divides by zero
+        size = (cap**self.rho).where(cap > 0, 0.0)
+        spend_scale = scale.sel({channel_coord: channel_of}).drop_vars(
+            channel_coord
+        ) * size.where(cap > 0, 1.0)
 
         pmd.Data(f"{p}_parent_idx", parent_idx, dims=(self.child_dim,))
         pmd.Data(
@@ -469,6 +502,13 @@ class NestedMediaEffect(DataVarMuEffect):
         )
         pmd.Data(f"{p}_{self.parent_dim}_scale", scale.values, dims=tuple(scale.dims))
         pmd.Data(f"{p}_{self.child_dim}_cap", cap.values, dims=tuple(cap.dims))
+        pmd.Data(f"{p}_{self.child_dim}_size", size.values, dims=tuple(size.dims))
+        spend_scale = spend_scale.transpose(*size.dims)
+        pmd.Data(
+            f"{p}_{self.child_dim}_spend_scale",
+            spend_scale.values,
+            dims=tuple(spend_scale.dims),
+        )
         pmd.Data(f"{p}_spend_share", share.values, dims=(self.child_dim,))
 
         self._register_covariates(mmm, model, share, live, channel_of)
@@ -630,10 +670,8 @@ class NestedMediaEffect(DataVarMuEffect):
         a channel's only live campaign.
         """
         p = self.prefix
-        cap = model[f"{p}_{self.child_dim}_cap"].get_value()
-        # campaign is the last dim of the cap
-        live = cap.reshape(-1, cap.shape[-1]).max(axis=0) > 0
         share = model[f"{p}_spend_share"].get_value()
+        live = share > 0
         parent_idx = model[f"{p}_parent_idx"].get_value()
         # live campaigns group by channel, each dead campaign alone; codes from 0
         group = np.where(live, parent_idx, parent_idx.max() + 1 + np.arange(len(live)))
@@ -695,6 +733,11 @@ class NestedMediaEffect(DataVarMuEffect):
     def create_effect(self, mmm: Model) -> XTensorVariable:
         """Build the nested campaign media contribution.
 
+        Each campaign evaluates the channel's saturation function on its spend
+        divided by its spend scale (channel scale times size), with the
+        channel's parameters except the amplitude, which is the channel
+        amplitude times the campaign's size and efficiency multiplier.
+
         Parameters
         ----------
         mmm : Model
@@ -709,47 +752,52 @@ class NestedMediaEffect(DataVarMuEffect):
         """
         model = mmm.model
         p = self.prefix
-
-        x = model[self.data_vars[0]]
-        onehot = model[f"{p}_parent_onehot"]
-        scale = model[f"{p}_{self.parent_dim}_scale"]
-        cap = model[f"{p}_{self.child_dim}_cap"]
-        live = (cap > 0).astype(cap.type.dtype)  # derived, so it cannot desync
-
-        x_scaled = x / self._gather_to_campaigns(model, scale)
-        beta_multiplier = self._campaign_multiplier(model)
-
-        # channel-level saturation parameters, gathered to campaigns
         saturation = self._channel_saturation(tuple(mmm.dims))
-        shape_params = {
-            name: self._gather_to_campaigns(model, var)
-            for name, var in saturation._create_distributions().items()
-        }
-
-        # the campaign curve is the channel curve scaled by campaign size on
-        # both axes: split-invariant for any saturation shape
-        # a dead campaign (cap 0) evaluates on size 1 and is then zeroed, so
-        # nothing divides by zero and it contributes nothing at any spend
-        size = (cap + (1 - live)) ** self.rho
-        x_rel = x_scaled / size
-        curve = saturation.function(x_rel, dim=Dim.DATE, **shape_params)
+        params = self._campaign_parameters(model, saturation)
         campaign_contribution = pmd.Deterministic(
             f"{p}_{self.child_dim}_contribution",
-            live * size * beta_multiplier * curve,
+            saturation.function(
+                model[self.data_vars[0]] / model[f"{p}_{self.child_dim}_spend_scale"],
+                dim=Dim.DATE,
+                **params,
+            ),
         )
-
-        self._register_campaign_parameters(
-            model, saturation, live, size, beta_multiplier
-        )
-
         pmd.Deterministic(
             f"{p}_{self.parent_dim}_contribution",
-            (campaign_contribution * onehot).sum(dim=self.child_dim),
+            (campaign_contribution * model[f"{p}_parent_onehot"]).sum(
+                dim=self.child_dim
+            ),
         )
         return pmd.Deterministic(
             effect_contribution_name(p),
             campaign_contribution.sum(dim=self.child_dim),
         )
+
+    def _campaign_parameters(
+        self, model: pm.Model, saturation: SaturationTransformation
+    ) -> dict[str, XTensorVariable]:
+        """Create the channel-level saturation priors and each campaign's parameters.
+
+        The channel parameters are gathered to campaigns; the amplitude becomes
+        ``f"{prefix}_beta_{child_dim}"``, the channel amplitude times the
+        campaign's size and multiplier, so a dead campaign (size 0) has none.
+        For Michaelis-Menten, the campaign's half-saturation point on the
+        channel-scaled axis is reported as ``f"{prefix}_lam_{child_dim}"``.
+        """
+        p = self.prefix
+        params = {
+            name: self._gather_to_campaigns(model, var)
+            for name, var in saturation._create_distributions().items()
+        }
+        size = model[f"{p}_{self.child_dim}_size"]
+        amplitude = self._amplitude_param
+        params[amplitude] = pmd.Deterministic(
+            f"{p}_beta_{self.child_dim}",
+            params[amplitude] * size * self._campaign_multiplier(model),
+        )
+        if isinstance(saturation, MichaelisMentenSaturation):
+            pmd.Deterministic(f"{p}_lam_{self.child_dim}", params["lam"] * size)
+        return params
 
     def _gather_to_campaigns(
         self, model: pm.Model, var: XTensorVariable
@@ -788,13 +836,8 @@ class NestedMediaEffect(DataVarMuEffect):
             log_mult = log_mult + (cov * gamma).sum(dim=self.covariate_dim)
         raw = pmd.math.exp(log_mult)
 
-        # live campaigns, as create_effect defines them, carry the weights
-        cap = model[f"{p}_{self.child_dim}_cap"]
-        live = (cap > 0).astype(cap.type.dtype)
-        extra_dims = [d for d in cap.type.dims if d != self.child_dim]
-        if extra_dims:
-            live = live.max(dim=extra_dims)
-        weight = model[f"{p}_spend_share"] * live
+        # the spend shares are the weights; a dead campaign has share 0
+        weight = model[f"{p}_spend_share"]
         onehot = model[f"{p}_parent_onehot"]
         weight_total = (weight * onehot).sum(dim=self.child_dim)
         channel_mean = (raw * weight * onehot).sum(dim=self.child_dim) / pmd.math.where(
@@ -802,39 +845,8 @@ class NestedMediaEffect(DataVarMuEffect):
         )
         normalised = raw / self._gather_to_campaigns(model, channel_mean)
         return pmd.Deterministic(
-            f"{p}_beta_multiplier", pmd.math.where(live > 0, normalised, 1.0)
+            f"{p}_beta_multiplier", pmd.math.where(weight > 0, normalised, 1.0)
         )
-
-    def _register_campaign_parameters(
-        self,
-        model: pm.Model,
-        saturation: SaturationTransformation,
-        live: XTensorVariable,
-        size: XTensorVariable,
-        beta_multiplier: XTensorVariable,
-    ) -> None:
-        """Per-campaign amplitude and half-saturation point, for reporting."""
-        p = self.prefix
-        amplitude = saturation.amplitude_param
-        if amplitude is not None:
-            pmd.Deterministic(
-                f"{p}_beta_{self.child_dim}",
-                self._gather_to_campaigns(
-                    model, model[saturation.variable_mapping[amplitude]]
-                )
-                * live
-                * size
-                * beta_multiplier,
-            )
-        if isinstance(saturation, MichaelisMentenSaturation):
-            # half-saturation point of campaign c on the scaled-spend axis
-            pmd.Deterministic(
-                f"{p}_lam_{self.child_dim}",
-                self._gather_to_campaigns(
-                    model, model[saturation.variable_mapping["lam"]]
-                )
-                * size,
-            )
 
     def add_campaign_lift_test_measurements(
         self,
@@ -847,10 +859,10 @@ class NestedMediaEffect(DataVarMuEffect):
         """Calibrate campaign saturation curves with lift-test results.
 
         For each row, the model's estimated lift on the campaign's own curve,
-        ``cap**rho * mult * (S((x + delta_x) / cap**rho) - S(x / cap**rho))``,
-        is conditioned on the
-        measured ``delta_y`` with ``likelihood``. Works for any saturation
-        shape.
+        the channel's saturation function with the campaign's parameters (see
+        :meth:`create_effect`) evaluated at ``x`` and ``x + delta_x`` divided
+        by the campaign's spend scale, is conditioned on the measured
+        ``delta_y`` with ``likelihood``, as the MMM does for its channels.
         This is the strongest campaign-level identification source: it does
         not rely on flighting contrasts in the historical spend.
 
@@ -859,8 +871,10 @@ class NestedMediaEffect(DataVarMuEffect):
         df_lift_test : pd.DataFrame
             One row per lift test with columns ``{child_dim}``, ``x``,
             ``delta_x``, ``delta_y``, ``sigma``. ``x`` and ``delta_x`` are in
-            spend units; they are scaled internally by the campaign's channel
-            scale. ``delta_y`` and ``sigma`` are in target units.
+            spend units; they are scaled internally by the campaign's spend
+            scale in the row's cell. ``delta_y`` and ``sigma`` are in target
+            units. The table needs a column for every model dim the campaign's
+            parameters carry.
         mmm : Model
             The MMM the effect was built into. The model must be built.
         likelihood : Prior, optional
@@ -897,12 +911,24 @@ class NestedMediaEffect(DataVarMuEffect):
         """
         model = mmm.model
         p = self.prefix
-        channel_coord_name = f"{p}_{self.parent_dim}"
         self._validate_lift_table(df_lift_test, model)
-
         rows = df_lift_test.reset_index(drop=True)
-        row_channel = rows[self.child_dim].astype(str).map(self.child_to_parent)
-        row_scale = self._row_channel_scale(rows, row_channel, model)
+        # the channel-level parameters are indexed by the effect's channel coord
+        rows[f"{p}_{self.parent_dim}"] = (
+            rows[self.child_dim].astype(str).map(self.child_to_parent)
+        )
+        spend_scale = self._row_values(model, f"{p}_{self.child_dim}_spend_scale", rows)
+        dead = rows.index[
+            self._row_values(model, f"{p}_{self.child_dim}_size", rows) == 0
+        ]
+        if len(dead):
+            raise ValueError(
+                f"Lift tests on campaigns with no spend in their cell (cap 0): "
+                f"rows {_preview(list(df_lift_test.index[dead]))}. The campaign "
+                "contributes nothing there at any spend, so the measurement could "
+                "not inform the model. Drop these rows, or refit once the campaign "
+                "has run there."
+            )
 
         if target_transform is None:
             row_target_scale = self._row_target_scale(rows, mmm)
@@ -913,39 +939,19 @@ class NestedMediaEffect(DataVarMuEffect):
         def scale_target(col: pd.Series) -> np.ndarray:
             return target_transform(col.to_numpy()[:, None])[:, 0]
 
-        df_scaled = rows.assign(
-            **{
-                "x": rows["x"] / row_scale,
-                "delta_x": rows["delta_x"] / row_scale,
-                "delta_y": scale_target(rows["delta_y"]),
-                "sigma": scale_target(rows["sigma"]),
-                # the saturation's channel-level params are indexed by the
-                # effect's channel coordinate
-                channel_coord_name: row_channel,
-            }
-        )
-
-        rho = self.rho
         saturation = self._channel_saturation(tuple(mmm.dims))
-        saturation_function = saturation.function
-
-        def campaign_curve(x, cap, beta_mult, **shape_params):
-            live = (cap > 0).astype(cap.type.dtype)
-            size = (cap + (1 - live)) ** rho
-            return (
-                live * size * beta_mult * saturation_function(x / size, **shape_params)
-            )
-
-        variable_mapping = {
-            "cap": f"{p}_{self.child_dim}_cap",
-            "beta_mult": f"{p}_beta_multiplier",
-            **saturation.variable_mapping,
-        }
-
         add_saturation_observations(
-            df_scaled,
-            variable_mapping=variable_mapping,
-            saturation_function=campaign_curve,
+            rows.assign(
+                x=rows["x"] / spend_scale,
+                delta_x=rows["delta_x"] / spend_scale,
+                delta_y=scale_target(rows["delta_y"]),
+                sigma=scale_target(rows["sigma"]),
+            ),
+            variable_mapping={
+                **saturation.variable_mapping,
+                self._amplitude_param: f"{p}_beta_{self.child_dim}",
+            },
+            saturation_function=saturation.function,
             model=model,
             likelihood=likelihood,
             name=name or f"{p}_lift_measurements",
@@ -954,8 +960,7 @@ class NestedMediaEffect(DataVarMuEffect):
 
     def _validate_lift_table(self, df_lift_test: pd.DataFrame, model: pm.Model) -> None:
         """Check the model is built and the lift table's columns, campaigns and rows."""
-        p = self.prefix
-        if f"{p}_beta_multiplier" not in model.named_vars:
+        if f"{self.prefix}_beta_{self.child_dim}" not in model.named_vars:
             raise RuntimeError(
                 "The model has not been built yet. Build the model before "
                 "adding lift test measurements."
@@ -964,78 +969,19 @@ class NestedMediaEffect(DataVarMuEffect):
         missing = required - set(df_lift_test.columns)
         if missing:
             raise KeyError(f"df_lift_test is missing columns {sorted(missing)}")
-
         campaigns = [str(c) for c in model.coords[self.child_dim]]
         unknown = set(df_lift_test[self.child_dim].astype(str)) - set(campaigns)
         if unknown:
             raise ValueError(f"Unknown campaigns in df_lift_test: {sorted(unknown)}")
         assert_valid_lift_rows(df_lift_test)
-        dead = self._dead_lift_rows(df_lift_test, model)
-        if dead:
-            raise ValueError(
-                f"Lift tests on campaigns with no spend in their cell (cap 0): "
-                f"rows {_preview(dead)}. The campaign contributes nothing there "
-                "at any spend, so the measurement could not inform the model. "
-                "Drop these rows, or refit once the campaign has run there."
-            )
 
-    def _dead_lift_rows(self, df_lift_test: pd.DataFrame, model: pm.Model) -> list:
-        """Index labels of the lift rows whose campaign has cap 0 in the row's cell.
-
-        Cap dims that the table has as columns select the row's cell; the
-        others are reduced with a max, so a row without them is dead only if
-        the campaign is dead in every cell.
-        """
-        name = f"{self.prefix}_{self.child_dim}_cap"
+    @staticmethod
+    def _row_values(model: pm.Model, name: str, rows: pd.DataFrame) -> np.ndarray:
+        """Value of the model data ``name`` in each row's cell, as lift rows index variables."""
         dims = model.named_vars_to_dims[name]
-        cap = xr.DataArray(
-            model[name].get_value(),
-            dims=dims,
-            coords={d: [str(c) for c in model.coords[d]] for d in dims},
-        )
-        selected = [d for d in dims if d in df_lift_test.columns]
-        row_cap = cap.sel(
-            {
-                d: xr.DataArray(df_lift_test[d].astype(str).to_numpy(), dims="row")
-                for d in selected
-            }
-        )
-        row_cap = row_cap.max([d for d in row_cap.dims if d != "row"])
-        return list(df_lift_test.index[row_cap.values == 0])
-
-    def _row_channel_scale(
-        self, rows: pd.DataFrame, row_channel: pd.Series, model: pm.Model
-    ) -> np.ndarray:
-        """Channel scale of each lift row, selected by its channel and model dims.
-
-        The scale carries the parent and any model dim the MMM's channel
-        scaling did not reduce; the lift table must provide those as columns.
-        """
-        p = self.prefix
-        channel_coord_name = f"{p}_{self.parent_dim}"
-        scale_name = f"{p}_{self.parent_dim}_scale"
-        scale_dims = tuple(model.named_vars_to_dims[scale_name])
-        channel_scale = xr.DataArray(
-            model[scale_name].get_value(),
-            dims=scale_dims,
-            coords={d: list(model.coords[d]) for d in scale_dims},
-        )
-        missing_dims = set(scale_dims) - {channel_coord_name} - set(rows.columns)
-        if missing_dims:
-            raise KeyError(
-                f"df_lift_test is missing the model dim columns "
-                f"{sorted(missing_dims)} needed to scale x/delta_x"
-            )
-        return channel_scale.sel(
-            {
-                channel_coord_name: xr.DataArray(row_channel.to_numpy(), dims="row"),
-                **{
-                    d: xr.DataArray(rows[d].to_numpy(), dims="row")
-                    for d in scale_dims
-                    if d != channel_coord_name
-                },
-            }
-        ).to_numpy()
+        assert_is_subset(set(dims), set(rows.columns))
+        indices = exact_row_indices(rows[list(dims)], model)
+        return model[name].get_value()[tuple(indices[d] for d in dims)]
 
     def _row_target_scale(self, rows: pd.DataFrame, mmm: Model) -> np.ndarray:
         """Target scale of each lift row, from the MMM's fitted target scaler.

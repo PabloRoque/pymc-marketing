@@ -225,7 +225,7 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
     },
     "mmm/nested_media.py": {
         "channel": (_DEFAULT, 1),
-        "saturation": ("field of the serialized effect", 5),
+        "saturation": ("field of the effect, validated and serialized", 6),
     },
     "mmm/optimization_variables.py": {
         "channel": (_DEFAULT, 1),

@@ -16,10 +16,8 @@ import warnings
 import numpy as np
 import pandas as pd
 import pymc as pm
-import pymc.dims as pmd
 import pytest
 import xarray as xr
-from pytensor.xtensor import as_xtensor
 
 from pymc_marketing.mmm import MMM, GeometricAdstock
 from pymc_marketing.mmm.components.saturation import (
@@ -244,42 +242,31 @@ def test_campaign_multiplier_normalises_the_covariate_shift():
     np.testing.assert_allclose(m, expected, rtol=1e-6)
 
 
-def test_register_campaign_parameters():
-    mmm = _make_mock_mmm()
-    effect = NestedMediaEffect(child_to_parent=MAPPING)  # Michaelis-Menten
+def test_campaign_parameters():
+    # the campaign amplitude is the channel amplitude times size and multiplier;
+    # the Michaelis-Menten half-saturation point is reported times size
+    mmm, _ = _build()  # Michaelis-Menten
     model = mmm.model
-
-    def const(value):
-        return as_xtensor(np.full(len(CAMPAIGNS), value), dims=("campaign",))
-
-    with model:
-        effect.create_data(mmm)
-        saturation = effect._channel_saturation(())
-        saturation._create_distributions()
-        effect._register_campaign_parameters(
-            model, saturation, const(1.0), const(2.0), const(3.0)
-        )
-
-    alpha, lam, beta_c, lam_c = pm.draw(
+    alpha, lam, size, mult, beta_c, lam_c = pm.draw(
         [
             model["nested_media_saturation_alpha"],
             model["nested_media_saturation_lam"],
+            model["nested_media_campaign_size"],
+            model["nested_media_beta_multiplier"],
             model["nested_media_beta_campaign"],
             model["nested_media_lam_campaign"],
         ],
         random_seed=4,
     )
     parent = [["tv", "search"].index(MAPPING[c]) for c in CAMPAIGNS]
-    np.testing.assert_allclose(beta_c, alpha[parent] * 2.0 * 3.0, rtol=1e-6)
-    np.testing.assert_allclose(lam_c, lam[parent] * 2.0, rtol=1e-6)
+    np.testing.assert_allclose(beta_c, alpha[parent] * size * mult, rtol=1e-6)
+    np.testing.assert_allclose(lam_c, lam[parent] * size, rtol=1e-6)
 
 
-def test_no_amplitude_deterministic_without_amplitude_param():
-    mmm, _ = _build(
+def test_saturation_without_an_amplitude_is_rejected():
+    # the campaign's size and multiplier live in the amplitude parameter
+    with pytest.raises(ValueError, match="TanhSaturationBaselined"):
         NestedMediaEffect(child_to_parent=MAPPING, saturation=TanhSaturation())
-    )
-    assert "nested_media_beta_campaign" not in mmm.model.named_vars
-    assert "nested_media_campaign_contribution" in mmm.model.named_vars
 
 
 @pytest.mark.parametrize("flighted", [False, True])
@@ -795,24 +782,6 @@ def test_validate_lift_table():
         effect._validate_lift_table(_lift_row(campaign=["radio"]), mmm.model)
 
 
-def test_row_channel_scale_selects_by_channel_and_geo():
-    effect = NestedMediaEffect(child_to_parent=MAPPING)
-    coords = {"nested_media_channel": ["tv", "search"], "geo": ["north", "south"]}
-    with pm.Model(coords=coords) as model:
-        pmd.Data(
-            "nested_media_channel_scale",
-            np.array([[1.0, 2.0], [10.0, 20.0]]),
-            dims=("geo", "nested_media_channel"),
-        )
-    rows = pd.DataFrame({"geo": ["south", "north", "south"]})
-    row_channel = pd.Series(["tv", "search", "search"])
-
-    scale = effect._row_channel_scale(rows, row_channel, model)
-    np.testing.assert_allclose(scale, [10.0, 2.0, 20.0])
-    with pytest.raises(KeyError, match="\\['geo'\\] needed to scale x/delta_x"):
-        effect._row_channel_scale(rows.drop(columns="geo"), row_channel, model)
-
-
 def test_row_target_scale():
     effect = NestedMediaEffect(child_to_parent=MAPPING)
     rows = pd.DataFrame({"geo": ["south", "north"]})
@@ -1321,7 +1290,8 @@ def test_float_dust_campaign_is_dead_everywhere():
         effect.create_effect(mmm)
         idata = pm.sample_prior_predictive(draws=20, random_seed=4)
 
-    assert model["nested_media_spend_share"].get_value()[2] > 0
+    # dead campaigns get share 0, so the dust cannot weigh in anywhere
+    assert model["nested_media_spend_share"].get_value()[2] == 0
     # only a and b enter the channel's zero sum: one free value, none for dust
     assert len(model.coords["nested_media_z_beta_free"]) == 1
     np.testing.assert_array_equal(
@@ -2041,22 +2011,21 @@ def test_lift_test_scaling_with_model_dims(monkeypatch, reduce_dims):
     assert scale_dims == (
         ("geo", "nested_media_channel") if per_geo else ("nested_media_channel",)
     )
-    scale_da = xr.DataArray(
-        mmm.model["nested_media_channel_scale"].get_value(),
-        dims=scale_dims,
-        coords={d: list(mmm.model.coords[d]) for d in scale_dims},
+    # x is divided by the campaign's spend scale in the row's cell: its
+    # channel scale times its size
+    scale_da = _data_array(mmm.model, "nested_media_channel_scale")
+    size_da = _data_array(mmm.model, "nested_media_campaign_size")
+    channel_scale = np.array(
+        [
+            float(
+                scale_da.sel(nested_media_channel="social").sel(
+                    {"geo": g} if per_geo else {}
+                )
+                * size_da.sel(campaign=c).sel({"geo": g} if per_geo else {})
+            )
+            for c, g in zip(df_lift["campaign"], df_lift["geo"], strict=True)
+        ]
     )
-    if per_geo:
-        channel_scale = np.array(
-            [
-                float(scale_da.sel(geo=g, nested_media_channel="social"))
-                for g in df_lift["geo"]
-            ]
-        )
-    else:
-        channel_scale = np.full(
-            len(df_lift), float(scale_da.sel(nested_media_channel="social"))
-        )
     if per_geo:
         row_target = np.array([float(target_scale.sel(geo=g)) for g in df_lift["geo"]])
     else:
