@@ -424,6 +424,33 @@ def test_generalized_pareto_xi_one_matches_michaelis_menten() -> None:
     np.testing.assert_allclose(y.eval(), expected.eval(), rtol=1e-12, atol=1e-15)
 
 
+def test_generalized_pareto_theta_fixed_by_default() -> None:
+    saturation = GeneralizedParetoSaturation()
+    assert saturation.function_priors["theta"] == 0.0
+    x = as_xtensor(np.linspace(0.0, 4.0, 41), dims=("date",))
+    with pm.Model(coords={"date": np.arange(41)}) as model:
+        saturation.apply(x)
+    assert "saturation_theta" not in model.named_vars
+
+
+def test_generalized_pareto_theta_prior_gives_s_curve() -> None:
+    saturation = GeneralizedParetoSaturation(
+        priors={"theta": Prior("HalfNormal", sigma=1.5, dims="channel")}
+    )
+    x = as_xtensor(
+        np.tile(np.linspace(0.0, 4.0, 41)[:, None], (1, 2)), dims=("date", "channel")
+    )
+    with pm.Model(coords={"date": np.arange(41), "channel": ["a", "b"]}) as model:
+        saturation.apply(x)
+    assert "saturation_theta" in model.named_vars
+    y = (
+        GeneralizedParetoSaturation()
+        .function(x[:, 0], lam=1.0, xi=0.5, beta=1.0, theta=3.0)
+        .eval()
+    )
+    assert np.argmax(np.diff(y)) > 0
+
+
 def simulate_reach(
     xi: float, rng: np.random.Generator, n_people: int = 20_000, n_periods: int = 52
 ) -> tuple[np.ndarray, np.ndarray]:

@@ -1044,13 +1044,19 @@ def michaelis_menten(
 GENERALIZED_PARETO_XI_EPS = 1e-6
 """Below this tail index, :func:`generalized_pareto_saturation` uses a series in ``xi``."""
 
+GENERALIZED_PARETO_MAX_THRESHOLD = 6
+"""Largest exposure threshold in the ``theta`` mixture of :func:`generalized_pareto_saturation`."""
+
 
 def generalized_pareto_saturation(
     x: XTensorLike,
     lam: XTensorLike,
     xi: XTensorLike,
+    theta: XTensorLike = 0.0,
 ) -> XTensorVariable:
-    r"""Generalized Pareto saturation: a concave curve with a tunable tail.
+    r"""Generalized Pareto saturation: a curve with a tunable tail and an optional S-shape.
+
+    With the default ``theta = 0`` the curve is concave:
 
     .. math::
 
@@ -1076,6 +1082,27 @@ def generalized_pareto_saturation(
     index is then the squared coefficient of variation of exposure rates across
     the audience.
 
+    **Exposure thresholds.** Suppose each person responds only once they have been
+    exposed :math:`K` times, and thresholds vary across people as
+    :math:`K - 1 \sim \text{Poisson}(\theta)`, truncated at
+    ``GENERALIZED_PARETO_MAX_THRESHOLD``. With :math:`N` the number of exposures a
+    person receives (negative binomial, mean :math:`\lambda x`, shape
+    :math:`1/\xi`), the share of the audience past their threshold is
+
+    .. math::
+
+        f(x) = \sum_{k \ge 1} P(K = k) \, P(N \ge k).
+
+    At :math:`\theta = 0` every threshold is one and this is the curve above.
+    Larger :math:`\theta` raises the typical threshold to :math:`1 + \theta`. The
+    curvature at zero is proportional to :math:`\theta - 1`, so the curve stays
+    concave for :math:`\theta < 1` and becomes S-shaped for :math:`\theta > 1`,
+    when the average person needs more than two exposures: little response until
+    people have been reached several times. The tail probabilities come from the negative binomial
+    recurrence, written without :math:`1/\xi`, so the curve stays smooth through
+    :math:`\xi = 0` (Poisson exposures), and the tail index keeps its meaning, so a
+    value fitted on a reach curve still applies.
+
     .. plot::
         :context: close-figs
 
@@ -1087,12 +1114,17 @@ def generalized_pareto_saturation(
 
         x_np = np.linspace(0, 5, 200)
         x = ptx.as_xtensor(pt.as_tensor_variable(x_np), dims=("x",))
+        fig, axes = plt.subplots(1, 2, figsize=(10, 4))
         for xi in [0.0, 0.5, 1.0, 2.0, 4.0]:
             y = generalized_pareto_saturation(x, lam=1.0, xi=xi).eval()
-            plt.plot(x_np, y, label=f"xi = {xi}")
-        plt.xlabel("x")
-        plt.ylabel("f(x)")
-        plt.legend()
+            axes[0].plot(x_np, y, label=f"xi = {xi}")
+        for theta in [0.0, 1.0, 2.0, 4.0]:
+            y = generalized_pareto_saturation(x, lam=1.0, xi=0.5, theta=theta).eval()
+            axes[1].plot(x_np, y, label=f"theta = {theta}")
+        axes[0].set(xlabel="x", ylabel="f(x)", title="Tail index (theta = 0)")
+        axes[1].set(xlabel="x", ylabel="f(x)", title="Exposure thresholds (xi = 0.5)")
+        axes[0].legend()
+        axes[1].legend()
         plt.show()
 
     Parameters
@@ -1101,12 +1133,18 @@ def generalized_pareto_saturation(
         Input tensor, for example spend or impressions per person. Must be
         non-negative.
     lam : float or tensor
-        Slope at zero. Must be positive. A tensor with dims, such as a per-channel
-        ``("channel",)`` value, is matched to ``x`` by dimension name.
+        Slope at zero when ``theta = 0``. Must be positive. A tensor with dims, such
+        as a per-channel ``("channel",)`` value, is matched to ``x`` by dimension
+        name.
     xi : float or tensor
         Tail index. Must be non-negative. Below ``GENERALIZED_PARETO_XI_EPS`` the
         curve is evaluated through a series expansion, so it stays smooth through
         ``xi = 0``. Matched to ``x`` by dimension name.
+    theta : float or tensor, default 0.0
+        Mean number of exposures, beyond the first, that a person needs before
+        responding. Must be non-negative. A Python number equal to 0 uses the closed
+        form above; any other value, or any tensor, sums over thresholds up to
+        ``GENERALIZED_PARETO_MAX_THRESHOLD``. Matched to ``x`` by dimension name.
 
     Returns
     -------
@@ -1125,6 +1163,7 @@ def generalized_pareto_saturation(
     x = as_xtensor(x)
     lam = as_xtensor(lam)
     xi = as_xtensor(xi)
+    closed_form = isinstance(theta, int | float) and theta == 0
     u = lam * x
     # log1p(xi * u) / xi divides by zero at xi == 0. Near zero use its series,
     # u - xi u^2 / 2 + xi^2 u^3 / 3, which keeps the value and the gradient in xi
@@ -1133,7 +1172,23 @@ def generalized_pareto_saturation(
     xi_safe = ptx.where(near_zero, 1.0, xi)
     series = u - xi * u**2 / 2 + xi**2 * u**3 / 3
     exponent = ptx.where(near_zero, series, ptx.math.log1p(xi_safe * u) / xi_safe)
-    return -ptx.math.expm1(-exponent)
+    reached = -ptx.math.expm1(-exponent)  # P(N >= 1)
+    if closed_form:
+        return reached
+    theta = as_xtensor(theta)
+    # P(N = n) / P(N = n - 1) = u (1 + (n - 1) xi) / (n (1 + xi u)), without 1 / xi.
+    ratio = u / (1 + xi * u)
+    pmf = ptx.math.exp(-exponent)  # P(N = 0)
+    survival = reached
+    weight = 1.0  # unnormalised P(K = k) = theta^(k - 1) / (k - 1)!
+    total, norm = survival, weight
+    for k in range(2, GENERALIZED_PARETO_MAX_THRESHOLD + 1):
+        pmf = pmf * ratio * (1 + (k - 2) * xi) / (k - 1)  # P(N = k - 1)
+        survival = survival - pmf  # P(N >= k)
+        weight = weight * theta / (k - 1)
+        total = total + weight * survival
+        norm = norm + weight
+    return total / norm
 
 
 def hill_function(

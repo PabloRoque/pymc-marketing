@@ -26,6 +26,7 @@ from pytensor.xtensor.type import XTensorVariable
 from xarray import DataArray
 
 from pymc_marketing.mmm.transformers import (
+    GENERALIZED_PARETO_MAX_THRESHOLD,
     GENERALIZED_PARETO_XI_EPS,
     ConvMode,
     TanhSaturationParameters,
@@ -1050,10 +1051,16 @@ class TestTransformersComposition:
 class TestGeneralizedParetoSaturation:
     x = np.linspace(0.0, 5.0, 51)
 
-    def evaluate(self, x, lam, xi):
+    def evaluate(self, x, lam, xi, theta=0.0):
         return generalized_pareto_saturation(
-            as_xtensor(np.asarray(x), dims=("x",)), lam, xi
+            as_xtensor(np.asarray(x), dims=("x",)), lam, xi, theta
         ).eval()
+
+    @staticmethod
+    def threshold_weights(theta):
+        k = np.arange(1, GENERALIZED_PARETO_MAX_THRESHOLD + 1)
+        w = sp.stats.poisson(theta).pmf(k - 1)
+        return k, w / w.sum()
 
     @pytest.mark.parametrize("lam", [0.5, 2.0])
     def test_xi_one_is_michaelis_menten(self, lam):
@@ -1120,6 +1127,86 @@ class TestGeneralizedParetoSaturation:
         assert np.all(np.isfinite(grads))
         assert grads[0] != 0.0
         np.testing.assert_allclose(grads, grads[0], rtol=1e-4)
+
+    @pytest.mark.parametrize("theta", [0.5, 2.0, 4.0])
+    @pytest.mark.parametrize("xi", [0.3, 1.0, 2.5])
+    def test_theta_matches_threshold_mixture(self, theta, xi):
+        """Sum over thresholds K of P(K = k) P(N >= k), N negative binomial."""
+        lam, x = 0.8, self.x[1:]
+        r = 1 / xi
+        n_exposures = sp.stats.nbinom(r, r / (r + lam * x))
+        k, w = self.threshold_weights(theta)
+        expected = sum(wk * n_exposures.sf(kk - 1) for kk, wk in zip(k, w, strict=True))
+        actual = generalized_pareto_saturation(
+            as_xtensor(x, dims=("x",)),
+            as_xtensor(np.float64(lam)),
+            as_xtensor(np.float64(xi)),
+            as_xtensor(np.float64(theta)),
+        ).eval()
+        np.testing.assert_allclose(actual, expected, rtol=1e-10)
+
+    @pytest.mark.parametrize("xi", [0.0, 0.5, 2.0])
+    def test_theta_tensor_zero_matches_closed_form(self, xi):
+        closed = self.evaluate(self.x, 2.0, xi)
+        mixture = self.evaluate(self.x, 2.0, xi, as_xtensor(np.float64(0.0), dims=()))
+        np.testing.assert_allclose(mixture, closed, rtol=1e-12, atol=1e-15)
+
+    def test_theta_xi_zero_is_poisson_mixture(self):
+        lam, theta, x = 2.0, 1.5, self.x[1:]
+        k, w = self.threshold_weights(theta)
+        expected = sum(
+            wk * sp.stats.poisson(lam * x).sf(kk - 1)
+            for kk, wk in zip(k, w, strict=True)
+        )
+        np.testing.assert_allclose(
+            self.evaluate(x, lam, 0.0, theta), expected, rtol=1e-6
+        )
+        below = self.evaluate(self.x, lam, 0.999 * GENERALIZED_PARETO_XI_EPS, theta)
+        above = self.evaluate(self.x, lam, 1.001 * GENERALIZED_PARETO_XI_EPS, theta)
+        np.testing.assert_allclose(below, above, atol=1e-8)
+
+    @pytest.mark.parametrize("xi", [0.0, 0.5, 2.0])
+    @pytest.mark.parametrize(
+        "theta, s_shaped", [(0.5, False), (0.9, False), (1.1, True)]
+    )
+    def test_theta_one_separates_concave_from_s_shaped(self, xi, theta, s_shaped):
+        x = np.linspace(0.0, 8.0, 4001)
+        curvature = np.diff(self.evaluate(x, 1.0, xi, np.float64(theta)), 2)
+        assert np.any(curvature > 1e-12) == s_shaped
+
+    @pytest.mark.parametrize("xi", [0.0, 0.5, 2.0])
+    def test_theta_above_one_is_s_shaped(self, xi):
+        y = self.evaluate(self.x, 2.0, xi, np.float64(3.0))
+        assert y[0] == 0.0
+        assert np.all(np.diff(y) > 0)
+        assert np.all(y < 1.0)
+        increments = np.diff(y)
+        bend = int(np.argmax(increments))
+        assert 0 < bend < len(increments) - 1
+        assert np.all(np.diff(increments[: bend + 1]) > 0)
+
+    def test_theta_gradient_finite(self):
+        """Gradients stay finite at zero input, at theta = 0 and near xi = 0."""
+        with pymc.Model(coords={"obs": np.arange(4)}) as m:
+            theta = pmd.HalfNormal("theta", sigma=1.5, dims=())
+            xi = pmd.HalfNormal("xi", sigma=1.0, dims=())
+            mu = generalized_pareto_saturation(
+                pmd.as_xtensor(np.array([0.0, 0.5, 0.0, 2.0]), dims=("obs",)),
+                2.0,
+                xi,
+                theta,
+            )
+            pmd.Normal(
+                "resid",
+                mu=mu,
+                sigma=pmd.as_xtensor(0.1, dims=()),
+                observed=pmd.as_xtensor(np.full(4, 0.4), dims=("obs",)),
+                dims=("obs",),
+            )
+            dlogp = m.compile_dlogp(jacobian=False)
+        for theta_v, xi_v in [(1e-12, 0.5), (0.6, 0.5), (3.0, 2.0), (1.0, 1e-9)]:
+            grads = dlogp({"theta_log__": np.log(theta_v), "xi_log__": np.log(xi_v)})
+            assert np.all(np.isfinite(grads))
 
     def test_broadcasts_parameters_by_dim_name(self):
         x = np.array([[0.0, 1.0], [2.0, 0.5], [1.0, 3.0]])

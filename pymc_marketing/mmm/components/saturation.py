@@ -496,6 +496,31 @@ class GeneralizedParetoSaturation(SaturationTransformation):
         centred on Michaelis-Menten.
     beta : tensor
         Asymptote of the response. Default prior: ``Prior("HalfNormal", sigma=2)``.
+    theta : float or tensor
+        Mean number of exposures, beyond the first, that a person needs before
+        responding. Default: fixed at ``0.0``, the concave curve above, where
+        everyone responds from their first exposure. Give it a prior to let the
+        curve bend:
+
+        .. math::
+
+            f(x) = \beta \sum_{k \ge 1} P(K = k) \, P(N \ge k),
+            \qquad K - 1 \sim \text{Poisson}(\theta),
+
+        the share of the audience exposed at least as often as their own threshold
+        :math:`K`, under the same exposure model and with the same tail index. The
+        curve stays concave for ``theta < 1`` and becomes S-shaped for
+        ``theta > 1``, when the average person needs more than two exposures. For
+        example:
+
+        - ``Prior("Exponential", lam=1)``: a mean threshold of two exposures a
+          priori, with a 37% chance of an S-shape. Lets the data show a threshold.
+        - ``Prior("Gamma", alpha=0.5, beta=1)``: most mass near zero, with a 16%
+          chance of an S-shape. Leans towards the concave curve.
+
+        Sales data locate the bend but measure ``theta`` only roughly, so read it
+        through its side of 1 rather than its exact value. See
+        :func:`~pymc_marketing.mmm.transformers.generalized_pareto_saturation`.
 
     .. plot::
         :context: close-figs
@@ -516,14 +541,15 @@ class GeneralizedParetoSaturation(SaturationTransformation):
 
     amplitude_param = "beta"
 
-    def function(self, x, lam, xi, beta, *, dim: str | None = None):
+    def function(self, x, lam, xi, beta, theta=0.0, *, dim: str | None = None):
         """Generalized Pareto saturation function."""
-        return beta * generalized_pareto_saturation(x, lam, xi)
+        return beta * generalized_pareto_saturation(x, lam, xi, theta)
 
     default_priors = {
         "lam": Prior("Gamma", alpha=3, beta=1),
         "xi": Prior("Gamma", mu=1, sigma=0.5),
         "beta": Prior("HalfNormal", sigma=2),
+        "theta": 0.0,
     }
 
     @staticmethod
