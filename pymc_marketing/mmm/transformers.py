@@ -22,8 +22,10 @@ import pytensor.xtensor as ptx
 from pymc.logprob.utils import CheckParameterValue
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorVariable
+from pytensor.xtensor.vectorization import XBlockwise
 
 from pymc_marketing.mmm.dims import XTensorLike
+from pymc_marketing.mmm.recursion import LinearRecursion
 
 
 class ConvMode(StrEnum):
@@ -144,6 +146,47 @@ def batched_convolution(
         raise ValueError(f"Wrong Mode: {mode}, expected one of {', '.join(ConvMode)}")
 
     return ptx.signal.convolve1d(padded_x, w, dims=(dim, kernel_dim), mode="valid")
+
+
+def batched_geometric_recursion(
+    x,
+    alpha,
+    *,
+    l_max: int,
+    dim: str,
+    mode: ConvMode | str = ConvMode.After,
+) -> XTensorVariable:
+    r"""Convolve ``x`` with the weights ``alpha**arange(l_max)`` along ``dim``, as a recursion.
+
+    Gives the same result as :func:`batched_convolution` with those weights, using
+    :math:`c_t = \alpha c_{t-1} + x_t - \alpha^{L} x_{t-L}`, so the cost is linear
+    in the length of ``dim`` and does not grow with ``l_max``. The modes shift the
+    window: ``Before`` by ``l_max - 1`` and ``Overlap`` by ``(l_max - 1) // 2``.
+    """
+    x = ptx.as_xtensor(x)
+    alpha = ptx.as_xtensor(alpha)
+    if mode == ConvMode.After:
+        shift = 0
+    elif mode == ConvMode.Before:
+        shift = l_max - 1
+    elif mode == ConvMode.Overlap:
+        shift = (l_max - 1) // 2
+    else:
+        raise ValueError(f"Wrong Mode: {mode}, expected one of {', '.join(ConvMode)}")
+    # float64 inside: in float32 the recursion's rounding error grows like eps / (1 - alpha)
+    dtype = (x + alpha).dtype
+    x, alpha = x.astype("float64"), alpha.astype("float64")
+    if shift:
+        x = ptx.concat([x, ptx.as_xtensor(pt.zeros(shift), dims=(dim,))], dim=dim)
+    x_lagged = ptx.concat([ptx.as_xtensor(pt.zeros(l_max), dims=(dim,)), x], dim=dim)
+    u = x - alpha**l_max * x_lagged.isel({dim: slice(None, -l_max)})
+    recursion = XBlockwise(
+        LinearRecursion(),
+        core_dims=(((dim,), (), ()), ((dim,),)),
+        signature=LinearRecursion.gufunc_signature,
+    )
+    c = recursion(u, alpha, ptx.as_xtensor(pt.zeros(())))
+    return c.isel({dim: slice(shift, None)}).astype(dtype)
 
 
 def binomial_adstock(
@@ -315,8 +358,8 @@ def geometric_adstock(
     alpha = _check_alpha(as_xtensor(alpha))
     lags = ptx.as_xtensor(pt.arange(l_max, dtype=x.dtype), dims=(kernel_dim,))
     w = ptx.math.power(alpha, lags)
-    w = w / w.sum(dim=kernel_dim) if normalize else w
-    return batched_convolution(x, w, dim=dim, kernel_dim=kernel_dim, mode=mode)
+    y = batched_geometric_recursion(x, alpha, l_max=l_max, dim=dim, mode=mode)
+    return y / w.sum(dim=kernel_dim) if normalize else y
 
 
 def delayed_adstock(

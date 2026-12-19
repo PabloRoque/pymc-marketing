@@ -4192,7 +4192,7 @@ class TestSplitIncrementalContribution:
 
         split = incr.split_incremental_contribution_current_future(frequency="original")
         assert bool(split["complete"].all())
-        assert bool((split["future"] == 0).all())
+        assert bool((np.abs(split["future"]) < 1e-10).all())
         assert not bool(split["current"].isnull().any())
 
     def test_truncated_cohorts_are_marked_unobserved(self, simple_fitted_mmm):
