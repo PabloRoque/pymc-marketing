@@ -300,7 +300,7 @@ from pymc_marketing.serialization import (
     SerializationError,
     serialization,
 )
-from pymc_marketing.special_priors import LogNormalPrior
+from pymc_marketing.special_priors import LogNormalPrior, MaskedPrior
 from pymc_marketing.version import __version__
 
 if TYPE_CHECKING:
@@ -1958,7 +1958,7 @@ class MMM(RegressionModelBuilder):
             dataset = self._link_spec.to_mean_scale(
                 dataset,
                 posterior,
-                self.model_config["likelihood"],
+                self._inner_likelihood,
                 target_scale,
                 self.output_var,
             )
@@ -2406,10 +2406,19 @@ class MMM(RegressionModelBuilder):
             self.xarray_dataset[DatasetVar.CHANNEL],
             self.scaling.channel,
         )
+        target = self.xarray_dataset[DatasetVar.TARGET]
+        likelihood_mask = self._likelihood_mask(self.xarray_dataset)
+        if likelihood_mask is not None:
+            # Inactive cells are not observations: keep them out of the scale.
+            target = target.where(likelihood_mask)
         self.scalers[DatasetVar.TARGET] = self._compute_scale_for_variable(
-            self.xarray_dataset[DatasetVar.TARGET],
+            target,
             self.scaling.target,
         )
+        if likelihood_mask is not None:
+            # A scaling group with no observed cell has no scale. Zero is what
+            # an unmasked all-zero group gets, and build_model handles it.
+            self.scalers[DatasetVar.TARGET] = self.scalers[DatasetVar.TARGET].fillna(0)
 
         # Scale-sensitive saturations (e.g. LogSaturation) must see raw spend
         # so their coefficients keep their intended interpretation. Forcing the
@@ -2432,6 +2441,39 @@ class MMM(RegressionModelBuilder):
             self.scalers[DatasetVar.CHANNEL] = xr.ones_like(
                 self.scalers[DatasetVar.CHANNEL]
             )
+
+    @property
+    def _inner_likelihood(self):
+        """The likelihood the link checks and mean-scale corrections see.
+
+        A mask removes cells from the logp but leaves the distribution of every
+        cell alone, so ``E[y]`` is the inner prior's: unwrap it.
+        """
+        likelihood = self.model_config["likelihood"]
+        return likelihood.prior if isinstance(likelihood, MaskedPrior) else likelihood
+
+    def _likelihood_mask(self, dataset: xr.Dataset) -> xr.DataArray | None:
+        """Return the masked likelihood's mask over the dates of ``dataset``.
+
+        The mask is aligned by label. Dates the mask does not cover, such as
+        the dates of a forecast, are active: the mask only says which cells
+        were not observed, and a prediction observes none.
+        """
+        likelihood = self.model_config["likelihood"]
+        if not isinstance(likelihood, MaskedPrior):
+            return None
+        mask = likelihood.mask
+        if Dim.DATE not in mask.coords:
+            raise ValueError(
+                "A masked likelihood needs a mask with date coordinates, so it "
+                "can be aligned to the data by label."
+            )
+        indexers = {Dim.DATE: dataset[Dim.DATE].values}
+        indexers |= {
+            dim: dataset[dim].values for dim in self.dims if dim in mask.coords
+        }
+        mask = mask.astype(bool).reindex(indexers, fill_value=True)
+        return mask.transpose(Dim.DATE, *self.dims)
 
     def _compute_scale_for_variable(
         self,
@@ -2998,20 +3040,26 @@ class MMM(RegressionModelBuilder):
         )
         self._target_is_placeholder = False
 
-        likelihood = self.model_config["likelihood"]
+        likelihood = self._inner_likelihood
+        likelihood_mask = self._likelihood_mask(self.xarray_dataset)
         if DatasetVar.TARGET in self.xarray_dataset.data_vars:
+            # Only active cells are observed, so only they are checked.
+            active_target = self.xarray_dataset[DatasetVar.TARGET]
+            active_target = (
+                active_target.values
+                if likelihood_mask is None
+                else active_target.transpose(*likelihood_mask.dims).values[
+                    likelihood_mask.values
+                ]
+            )
             # Link-independent: every link and likelihood would fit an
             # infinite target as 0 after the clamp below.
-            _reject_infinite_target(self.xarray_dataset[DatasetVar.TARGET].values)
-            self._link_spec.validate_target(
-                self.xarray_dataset[DatasetVar.TARGET].values
-            )
+            _reject_infinite_target(active_target)
+            self._link_spec.validate_target(active_target)
             # LogNormalPrior observes the raw target on the strictly positive
             # support, which the link-level validate_target cannot know about.
             if isinstance(likelihood, LogNormalPrior):
-                likelihood.validate_observed(
-                    self.xarray_dataset[DatasetVar.TARGET].values
-                )
+                likelihood.validate_observed(active_target)
         LinkSpec.validate_likelihood_compatibility(self.link, likelihood)
 
         if self.link == LinkFunction.LOG and self.mu_effects:
@@ -3084,9 +3132,16 @@ class MMM(RegressionModelBuilder):
             # and failing it would break building a model in order to look at
             # its prior, so skip the check rather than reject the placeholder.
             if np.any(self.xarray_dataset[DatasetVar.TARGET].values != 0):
+                observed = target_data_scaled
+                if likelihood_mask is not None:
+                    observed = (
+                        _scale_target(self.xarray_dataset._target, self.scalers._target)
+                        .transpose(*likelihood_mask.dims)
+                        .values[likelihood_mask.values]
+                    )
                 LinkSpec.validate_likelihood_support(
-                    self.model_config["likelihood"],
-                    target_data_scaled,
+                    likelihood,
+                    observed,
                     target_scale=self.scalers[DatasetVar.TARGET].values,
                 )
 
@@ -3251,6 +3306,7 @@ class MMM(RegressionModelBuilder):
                 mu=mu_var,
                 observed=target_data_scaled,
                 xdist=True,
+                **({} if likelihood_mask is None else {"mask": likelihood_mask}),
             )
 
     def _validate_date_overlap_with_include_last_observations(
@@ -3518,6 +3574,10 @@ class MMM(RegressionModelBuilder):
                 data[Var.TARGET_SCALED] = _scale_target(
                     target_values, self.scalers._target
                 ).astype(scaled_dtype)
+
+        mask_name = f"{self.output_var}_mask"
+        if mask_name in model.named_vars:
+            data[mask_name] = self._likelihood_mask(dataset_xarray)
 
         pm.set_data(data, coords=coords, model=model)
 
@@ -5517,7 +5577,7 @@ class MMM(RegressionModelBuilder):
         # the mean scale fails without changing the graph.
         mean_ratio = (
             self._link_spec.mean_ratio_tensor(
-                self.model, self.model_config["likelihood"], self.output_var
+                self.model, self._inner_likelihood, self.output_var
             )
             if central_tendency == "mean"
             else None

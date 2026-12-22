@@ -1044,8 +1044,12 @@ class MaskedPrior:
         mu: pt.TensorLike,
         observed: pt.TensorLike,
         xdist: bool = False,
+        mask: xr.DataArray | None = None,
     ) -> TensorVariable:
         """Create an observed variable over the active subset and expand to full dims.
+
+        With ``xdist=True`` the variable is observed over the full grid instead,
+        and the mask only switches off the logp of inactive cells.
 
         Parameters
         ----------
@@ -1062,7 +1066,37 @@ class MaskedPrior:
             Deterministic variable over the full dims with observed RV on active entries.
         """
         if xdist:
-            raise NotImplementedError(f"{self!r} only supports xdist=False")
+            # Observe the full grid and switch off the logp of inactive cells, so
+            # predictive draws cover every cell and the mask, model data named
+            # f"{name}_mask", can be reset with the rest of the data.
+            mask_data = pmd.Data(
+                f"{name}_mask", (self.mask if mask is None else mask).astype(bool)
+            )
+            dist = getattr(pmd, self.prior.distribution)
+            params = {
+                key: value.create_variable(f"{name}_{key}", xdist=True)
+                if hasattr(value, "create_variable")
+                else _param_value_with_dims(key, value, dims=self.prior.dims)
+                for key, value in self.prior.parameters.items()
+            }
+            # The draw takes its dims order from the parameters, and must already
+            # be in ``self.dims`` order (date first) for the custom logp to apply.
+            params["mu"] = as_xtensor(mu).transpose(*self.dims)
+            keys = list(params)
+            return pmd.CustomDist(
+                name,
+                *params.values(),
+                dist=lambda *args: dist.dist(
+                    **dict(zip(keys, args[:-1], strict=True)), dim_lengths=args[-1]
+                ),
+                logp=lambda value, *args: pmd.math.where(
+                    mask_data,
+                    pm.logp(dist.dist(**dict(zip(keys, args, strict=True))), value),
+                    0.0,
+                ),
+                observed=observed,
+                dims=self.dims,
+            )
 
         model = pm.modelcontext(None)
         flat_mask = self.mask.values.ravel().astype(bool)
